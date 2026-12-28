@@ -1,0 +1,400 @@
+"""Tests for PTY terminals, terminal WebSocket, uploads, and notification hook SSE."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+from pathlib import Path
+from typing import AsyncIterator
+
+import httpx
+import pytest
+import pytest_asyncio
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from overtone import terminals as terminals_mod
+from overtone.dispatcher import AgentDispatcher
+from tests.conftest import asgi_client, git, make_dispatcher, running, serve
+
+
+@pytest.fixture(autouse=True)
+def plain_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the developer's shell rc files out of the tests.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    # Jobs that ignore SIGHUP are only SIGKILLed once the grace period is over.
+    monkeypatch.setattr(terminals_mod, "CLOSE_GRACE_SECONDS", 0.15)
+
+
+@pytest_asyncio.fixture
+async def dispatcher(tmp_path: Path) -> AsyncIterator[AgentDispatcher]:
+    async with running(make_dispatcher(tmp_path / "state")[0]) as disp:
+        yield disp
+
+
+@pytest_asyncio.fixture
+async def base_url(dispatcher: AgentDispatcher) -> AsyncIterator[str]:
+    async with serve(dispatcher) as url:
+        yield url
+
+
+async def wait_until(predicate, timeout: float = 8.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.02)
+
+
+async def read_until(ws, needle: bytes, timeout: float = 8.0) -> bytes:
+    buf = b""
+    async with asyncio.timeout(timeout):
+        while needle not in buf:
+            frame = await ws.recv()
+            if isinstance(frame, bytes):
+                buf += frame
+    return buf
+
+
+def alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except FileNotFoundError:
+        return False
+
+
+async def test_pty_io_resize_history_and_exit(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    mgr = dispatcher.terminals
+    session = mgr.create("shell", str(tmp_path), cols=100, rows=30)
+    session.write(b"pwd; stty size; echo id=$OVERTONE_TERMINAL_ID\n")
+    await wait_until(lambda: f"id={session.terminal_id}".encode() in session.history)
+    assert str(tmp_path).encode() in session.history
+    assert b"30 100" in session.history
+
+    session.resize(120, 40)
+    session.write(b"stty size\n")
+    await wait_until(lambda: b"40 120" in session.history)
+    with pytest.raises(ValueError):
+        session.resize(0, 40)
+
+    session.write(b"exit 3\n")
+    await asyncio.wait_for(session.exited.wait(), 8)
+    assert session.exit_code == 3
+    history, sub = session.attach()
+    assert b"40 120" in history
+    assert await sub.get() == {"type": "exit", "exit_code": 3}
+    await mgr.close(session.terminal_id)
+    assert mgr.list() == []
+
+
+async def test_history_is_a_bounded_ring(dispatcher: AgentDispatcher) -> None:
+    session = dispatcher.terminals.create()
+    # Multi-byte output, so that trimming has to respect UTF-8 character boundaries.
+    session.write("yes あ | head -c 200000; echo; echo ta''il\n".encode())
+    await wait_until(lambda: b"tail" in session.history)
+    assert len(session.history) <= terminals_mod.HISTORY_LIMIT_BYTES
+    assert session.history[0] & 0xC0 != 0x80
+
+
+async def test_close_and_stop_kill_background_jobs(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    async def start_job(name: str) -> tuple[terminals_mod.TerminalSession, int]:
+        pid_file = tmp_path / name
+        session = dispatcher.terminals.create()
+        # `set -m` puts the job in its own process group; it also ignores SIGHUP.
+        session.write(f"set -m; (trap '' HUP; exec sleep 60) & echo $! > {pid_file}\n".encode())
+        await wait_until(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+        return session, int(pid_file.read_text())
+
+    first, first_job = await start_job("first")
+    second, second_job = await start_job("second")
+    assert os.getpgid(first_job) != first.pid
+
+    await dispatcher.terminals.close(first.terminal_id)
+    await wait_until(lambda: not alive(first_job) and not alive(first.pid))
+    assert alive(second_job)
+
+    await dispatcher.stop()
+    await wait_until(lambda: not alive(second_job) and not alive(second.pid))
+    assert dispatcher.terminals.list() == []
+
+
+async def test_create_validation_presets_and_env(
+    dispatcher: AgentDispatcher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mgr = dispatcher.terminals
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    for kwargs in ({"preset": "bash"}, {"cwd": str(tmp_path / "missing")}, {"cols": "80"}):
+        with pytest.raises(ValueError):
+            mgr.create(**kwargs)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("claude", "codex", "agy"):
+        (bin_dir / name).write_text(f'#!/bin/sh\necho "{name}-ran key=[$ANTHROPIC_API_KEY] argc=$# args=[$*]"\n')
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    for name in ("claude", "codex", "agy"):
+        session = mgr.create(name)
+        await asyncio.wait_for(session.exited.wait(), 8)
+        args = ["--settings", '{"altScreenMode": "always"}'] if name == "agy" else []
+        assert f"{name}-ran key=[] argc={len(args)} args=[{' '.join(args)}]".encode() in session.history
+
+
+async def test_websocket_stream_and_reconnect(base_url: str) -> None:
+    ws_base = base_url.replace("http://", "ws://")
+    async with httpx.AsyncClient(base_url=base_url) as client:
+        created = await client.post("/api/terminals", json={"preset": "shell"})
+        assert created.status_code == 201
+        tid = created.json()["terminal_id"]
+        url = f"{ws_base}/ws/terminals/{tid}"
+
+        async with connect(url, origin=base_url) as ws:
+            await ws.send(json.dumps({"type": "resize", "cols": 111, "rows": 33}))
+            await ws.send(b"stty size\n")
+            await read_until(ws, b"33 111")
+            await ws.send(json.dumps({"type": "input", "data": "echo mar''ker-1\n"}))
+            await read_until(ws, b"marker-1")
+            await ws.send("not json")
+            async with asyncio.timeout(8):
+                while True:
+                    frame = await ws.recv()
+                    if isinstance(frame, str):
+                        assert json.loads(frame)["type"] == "error"
+                        break
+            # A ping is answered and leaves the session usable.
+            await ws.send(json.dumps({"type": "ping"}))
+            async with asyncio.timeout(8):
+                while isinstance(frame := await ws.recv(), bytes):
+                    pass
+            assert json.loads(frame) == {"type": "pong"}
+            await ws.send(b"echo af''ter-ping\n")
+            await read_until(ws, b"after-ping")
+
+        async with connect(url) as ws:
+            await read_until(ws, b"marker-1")  # replayed from the ring buffer
+            resized = await client.post(f"/api/terminals/{tid}/resize", json={"cols": 90, "rows": 20})
+            assert resized.json()["cols"] == 90
+            assert (await client.get("/api/terminals")).json()["count"] == 1
+            assert (await client.delete(f"/api/terminals/{tid}")).status_code == 200
+            frames = []
+            with pytest.raises(ConnectionClosed):
+                async with asyncio.timeout(8):
+                    while True:
+                        frames.append(await ws.recv())
+            assert any(isinstance(f, str) and json.loads(f)["type"] == "exit" for f in frames)
+
+        assert (await client.delete(f"/api/terminals/{tid}")).status_code == 404
+        async with connect(url) as ws:
+            with pytest.raises(ConnectionClosed) as closed:
+                await ws.recv()
+            assert closed.value.rcvd.code == 4404
+
+
+async def test_cross_site_requests_are_rejected(
+    dispatcher: AgentDispatcher, base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setattr(dispatcher.config, "server", replace(dispatcher.config.server, public_url="https://overtone.example.ts.net"))
+    ws_url = base_url.replace("http://", "ws://") + "/ws/terminals/anything"
+    with pytest.raises(InvalidStatus):
+        async with connect(ws_url, origin="https://evil.example"):
+            pass
+    async with httpx.AsyncClient(base_url=base_url) as client:
+        evil = {"Origin": "https://evil.example"}
+        rebound = {"Host": "evil.example", "Origin": "http://evil.example"}
+        tauri = [{"Origin": o} for o in ("tauri://localhost", "http://tauri.localhost", "https://tauri.localhost")]
+        for headers in (evil, rebound, {"Origin": "null"}, *tauri):
+            assert (await client.post("/api/terminals", json={}, headers=headers)).status_code == 403
+        assert (await client.post("/api/terminals", content=b"{}")).status_code == 400
+        assert (await client.get("/api/terminals")).json()["count"] == 0
+        public = {"Host": "overtone.example.ts.net", "Origin": "https://overtone.example.ts.net"}
+        assert (await client.get("/api/terminals", headers=public)).status_code == 200
+
+
+async def test_uploads_keep_bytes_and_names_and_guard_size(
+    dispatcher: AgentDispatcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uploads = dispatcher.config.state_dir / "uploads"
+    data = "text \u65e5\u672c\u8a9e\r\n".encode() + bytes(range(256))
+    encoded = base64.b64encode(data).decode()
+    async with asgi_client(dispatcher) as client:
+
+        async def upload(**payload: object) -> httpx.Response:
+            return await client.post("/api/terminals/uploads", json=payload)
+
+        for filename, mime_type, saved_as in (
+            ("../../my shot;rm.png", None, "my_shot_rm.png"),
+            ("logs.v2.tar.gz", "application/gzip", "logs.v2.tar.gz"),
+            ("a" * 100 + ".tar.gz", None, "a" * 80 + ".tar.gz"),
+            ("Makefile", "text/plain", "Makefile"),
+            (".env", None, "env"),
+            ("screenshot", "image/png", "screenshot.png"),
+            (None, "text/plain", "upload.txt"),
+        ):
+            r = await upload(filename=filename, mime_type=mime_type, content_base64=encoded)
+            assert r.status_code == 201
+            path = Path(r.json()["local_path"])
+            assert path.parent == uploads and path.read_bytes() == data
+            assert path.name.split("-", 1)[1] == saved_as
+
+        clipboard = await upload(content_base64="data:image/png;base64,aGk=")
+        assert clipboard.json()["local_path"].endswith(".png")
+        assert (await upload(content_base64="!!!")).status_code == 400
+
+        monkeypatch.setattr(terminals_mod, "MAX_UPLOAD_BYTES", 8)
+        assert (await upload(content_base64=base64.b64encode(b"12345678").decode())).status_code == 201
+        r = await upload(content_base64=base64.b64encode(b"123456789").decode())
+        assert r.status_code == 413 and r.json()["error_code"] == "UPLOAD_TOO_LARGE"
+        assert len(list(uploads.iterdir())) == 9
+
+
+async def test_uploads_list_serve_and_delete(dispatcher: AgentDispatcher) -> None:
+    uploads = dispatcher.config.state_dir / "uploads"
+    url = "/api/terminals/uploads"
+    async with asgi_client(dispatcher) as client:
+        assert (await client.get(url)).json() == {"count": 0, "uploads": []}
+
+        saved = []
+        for index, filename in enumerate(("shot.PNG", "icon.svg", "page.html", "a.tar.gz")):
+            r = await client.post(url, json={"filename": filename, "content_base64": "aGk="})
+            saved.append(r.json())
+            os.utime(saved[-1]["local_path"], (1000 + index, 1000 + index))
+        (uploads / "plain name #1.webp").write_bytes(b"x")
+        os.utime(uploads / "plain name #1.webp", (2000, 2000))
+        (uploads / "subdir").mkdir()
+
+        listed = (await client.get(url)).json()
+        assert listed["count"] == 5
+        items = listed["uploads"]
+        assert [i["display_name"] for i in items] == [
+            "plain name #1.webp", "a.tar.gz", "page.html", "icon.svg", "shot.PNG",
+        ]
+        assert [i["is_image"] for i in items] == [True, False, False, False, True]
+        assert [i["mime_type"] for i in items] == [
+            "image/webp", "application/gzip", "text/html", "image/svg+xml", "image/png",
+        ]
+        png = items[-1]
+        assert png["created_at"] == "1970-01-01T00:16:40+00:00"
+        assert png["size"] == 2 and png["url"] == f"{url}/{png['filename']}"
+        assert {k: v for k, v in saved[0].items() if k != "created_at"} == {
+            k: v for k, v in png.items() if k != "created_at"
+        }
+        assert items[0]["url"] == f"{url}/plain%20name%20%231.webp"
+
+        for item in items:
+            r = await client.get(item["url"])
+            assert r.status_code == 200 and r.content == Path(item["local_path"]).read_bytes()
+            assert r.headers["x-content-type-options"] == "nosniff"
+            assert "default-src 'none'" in r.headers["content-security-policy"]
+            disposition = r.headers["content-disposition"].split(";")[0]
+            assert disposition == ("inline" if item["is_image"] else "attachment")
+            expected = item["mime_type"] if item["is_image"] else "application/octet-stream"
+            assert r.headers["content-type"] == expected
+
+        evil = {"Origin": "https://evil.example"}
+        assert (await client.delete(png["url"], headers=evil)).status_code == 403
+        assert (await client.get(png["url"], headers=evil)).status_code == 403
+        assert Path(png["local_path"]).exists()
+        deleted = await client.delete(png["url"])
+        assert deleted.json() == {"deleted": True, "filename": png["filename"], "freed_bytes": 2}
+        assert not Path(png["local_path"]).exists()
+        for method in ("GET", "DELETE"):
+            r = await client.request(method, png["url"])
+            assert r.status_code == 404 and r.json()["error_code"] == "UPLOAD_NOT_FOUND"
+        assert (await client.get(url)).json()["count"] == 4
+
+
+async def test_uploads_reject_traversal_and_symlinks(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    state_dir = dispatcher.config.state_dir
+    uploads = state_dir / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    secret = state_dir / "secret.txt"
+    secret.write_text("secret")
+    (uploads / "link.txt").symlink_to(secret)
+    (uploads / "subdir").mkdir()
+    (uploads / "subdir" / "nested.txt").write_text("nested")
+
+    assert terminals_mod.list_uploads(state_dir) == []
+    for name in ("", ".", "..", "../secret.txt", str(secret), "subdir/nested.txt", "..\\secret.txt", "a\0b"):
+        for func in (terminals_mod.resolve_upload, terminals_mod.delete_upload):
+            with pytest.raises(ValueError, match="INVALID_REQUEST"):
+                func(state_dir, name)
+
+    async with asgi_client(dispatcher) as client:
+        for method in ("GET", "DELETE"):
+            for encoded, status in (
+                ("..%2Fsecret.txt", 400),
+                ("%2E%2E", 400),
+                ("%2E%2E%2Fsecret.txt", 400),
+                ("subdir%2Fnested.txt", 400),
+                ("..%5Csecret.txt", 400),
+                ("a%00b", 400),
+                ("link.txt", 404),
+                ("subdir", 404),
+                ("a" * 300, 404),
+            ):
+                r = await client.request(method, f"/api/terminals/uploads/{encoded}")
+                assert r.status_code == status, (method, encoded)
+    assert secret.read_text() == "secret"
+    assert (uploads / "link.txt").is_symlink()
+    assert (uploads / "subdir" / "nested.txt").exists()
+
+
+async def test_hook_event_is_forwarded_over_sse(base_url: str) -> None:
+    async with httpx.AsyncClient(base_url=base_url, timeout=8) as client:
+        async with client.stream("GET", "/api/stream/events") as stream:
+            lines = stream.aiter_lines()
+            assert await anext(lines) == "event: connected"
+            r = await client.post(
+                "/api/hooks/event", json={"hook_event_name": "Stop", "message": "done", "cwd": "/tmp"}
+            )
+            assert r.status_code == 202
+            async with asyncio.timeout(8):
+                async for line in lines:
+                    if line == "event: notification":
+                        data = json.loads((await anext(lines)).removeprefix("data: "))
+                        break
+        assert data["event"] == "session-stop"
+        assert data["message"] == "done"
+        assert (await client.post("/api/hooks/event", json={})).status_code == 400
+
+
+async def test_session_metadata_and_rename(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    repo = tmp_path / "my-project"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "feature/x")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    async with asgi_client(dispatcher) as client:
+        created = (await client.post("/api/terminals", json={"cwd": f"{repo}/"})).json()
+        assert created["title"] == created["project_name"] == "my-project"
+        assert created["branch"] == "feature/x"
+        tid = created["terminal_id"]
+        other = (await client.post("/api/terminals", json={"cwd": str(plain), "title": "  custom  "})).json()
+        assert other["title"] == "custom" and other["branch"] is None
+
+        session = dispatcher.terminals.get(tid)
+        before = session.last_output_at
+        assert before >= session.created_at
+        session.write(b"echo out''put\n")
+        await wait_until(lambda: b"output" in session.history)
+        assert session.last_output_at > before
+
+        url = f"/api/terminals/{tid}"
+        renamed = await client.patch(url, json={"title": " review "})
+        assert renamed.status_code == 200 and renamed.json()["title"] == "review"
+        listed = (await client.get("/api/terminals")).json()
+        assert listed["server_time"]
+        assert {t["terminal_id"]: t["title"] for t in listed["terminals"]}[tid] == "review"
+        assert (await client.patch(url, json={"title": "  "})).json()["title"] == "my-project"
+        assert len((await client.patch(url, json={"title": "a" * 300})).json()["title"]) == 200
+        for bad in ({}, {"title": 1}, {"title": None}):
+            assert (await client.patch(url, json=bad)).status_code == 400
+        assert (await client.patch("/api/terminals/nope", json={"title": "x"})).status_code == 404
+        evil = {"Origin": "https://evil.example"}
+        assert (await client.patch(url, json={"title": "x"}, headers=evil)).status_code == 403

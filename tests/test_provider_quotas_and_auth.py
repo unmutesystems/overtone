@@ -1,0 +1,327 @@
+"""Passive 3-provider quota collection and unified provider auth status."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from overtone.adapters.base import AuthCheckResult
+from overtone.dispatcher import AgentDispatcher
+from overtone.storage import DispatcherStore
+from overtone.telemetry import (
+    CodexQuotaCollector,
+    ProviderAccountCollector,
+    build_provider_quota,
+    find_claude_quota_in_logs,
+    parse_agy_login_status,
+    parse_claude_auth_status,
+    parse_claude_stream_json_line,
+    read_codex_account,
+)
+from tests.conftest import make_mock_registry, make_test_config
+
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+FUTURE = int((NOW + timedelta(days=3)).timestamp())
+
+
+def _claude_line(utilization: float = 0.38, *, written_at: str | None = None, **info) -> str:
+    payload = {
+        "status": "allowed",
+        "resetsAt": FUTURE,
+        "rateLimitType": "seven_day",
+        "unifiedWindows": {"seven_day": {"utilization": utilization, "resetsAt": FUTURE, "status": "allowed"}},
+        **info,
+    }
+    obj = {"type": "rate_limit_event", "rate_limit_info": payload}
+    if written_at:
+        obj["written_at"] = written_at
+    return json.dumps(obj, separators=(",", ":"))
+
+
+def _snapshot(line: str) -> dict:
+    events, result = parse_claude_stream_json_line("t1", line, default_model="m")
+    assert result is None and events[0].event_type == "quota_snapshot"
+    return events[0].details["quota"]
+
+
+def _buckets(quota: dict) -> dict:
+    return {b["id"]: b for g in quota["groups"] for b in g["buckets"]}
+
+
+def _write_log(tasks_dir: Path, task: str, *lines: str, mtime: float | None = None) -> None:
+    path = tasks_dir / task / "execution.log"
+    path.parent.mkdir(parents=True)
+    path.write_text("=== STDOUT ===\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    if mtime:
+        os.utime(path, (mtime, mtime))
+
+
+def _write_session(path: Path, timestamp: str, rate_limits: dict | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = {"timestamp": timestamp, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": rate_limits}}
+    path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+
+def test_claude_rate_limit_event_parsing():
+    bucket = _buckets(_snapshot(_claude_line()))["claude-seven_day"]
+    assert bucket["remaining_fraction"] == 0.62
+    assert bucket["window"] == "7d"
+    assert bucket["reset_time"] == datetime.fromtimestamp(FUTURE, timezone.utc).isoformat()
+
+    over = _snapshot(
+        _claude_line(unifiedWindows={"five_hour": {"utilization": 1.4, "resetsAt": "2099-01-01T00:00:00Z"}})
+    )
+    assert _buckets(over)["claude-five_hour"]["remaining_fraction"] == 0.0
+    assert _buckets(over)["claude-five_hour"]["reset_time"] == "2099-01-01T00:00:00+00:00"
+    # Top-level rateLimitType not listed in unifiedWindows is still reported.
+    assert _buckets(over)["claude-seven_day"]["remaining_fraction"] is None
+
+    rejected = _snapshot(_claude_line(unifiedWindows=None, status="rejected", rateLimitType="five_hour"))
+    assert _buckets(rejected)["claude-five_hour"]["remaining_fraction"] == 0.0
+
+
+def test_persistence_merges_windows_and_ignores_older_observations(tmp_path: Path):
+    db = tmp_path / "d.db"
+    # A database created before provider_quotas existed.
+    sqlite3.connect(db).close()
+    store = DispatcherStore(db)
+    five = {"five_hour": {"utilization": 0.5, "resetsAt": FUTURE}}
+    store.save_provider_quota(
+        "claude",
+        _snapshot(_claude_line(written_at="2026-01-02T00:00:00Z", unifiedWindows=five, rateLimitType="five_hour")),
+    )
+    store.save_provider_quota("claude", _snapshot(_claude_line(0.2, written_at="2026-01-03T00:00:00Z")))
+    store.save_provider_quota("claude", _snapshot(_claude_line(0.9, written_at="2026-01-01T00:00:00Z")))
+    store.close()
+
+    reopened = DispatcherStore(db)
+    buckets = _buckets(reopened.get_provider_quota("claude"))
+    assert buckets["claude-seven_day"]["remaining_fraction"] == 0.8
+    assert buckets["claude-five_hour"]["remaining_fraction"] == 0.5
+    reopened.close()
+
+
+def test_execution_log_seeding_picks_latest_event(tmp_path: Path):
+    tasks = tmp_path / "tasks"
+    _write_log(tasks, "old", _claude_line(0.1, written_at="2026-01-01T00:00:00Z"), mtime=1_700_000_000)
+    # Quoted inside another message: not a real event.
+    _write_log(
+        tasks,
+        "new",
+        _claude_line(0.3, written_at="2026-02-01T00:00:00Z"),
+        json.dumps({"type": "user", "text": _claude_line(0.99, written_at="2026-03-01T00:00:00Z")}),
+        "{broken rate_limit_event",
+    )
+    found = find_claude_quota_in_logs(tasks)
+    assert _buckets(found)["claude-seven_day"]["remaining_fraction"] == 0.7
+    assert found["source"] == "claude_execution_log"
+    assert find_claude_quota_in_logs(tmp_path / "missing") is None
+
+
+async def test_codex_session_rate_limits(tmp_path: Path):
+    sessions = tmp_path / "sessions"
+    window = {"used_percent": 3.0, "window_minutes": 10080, "resets_at": FUTURE}
+    _write_session(
+        sessions / "2026/01/01/a.jsonl",
+        "2026-01-01T00:00:00Z",
+        {"primary": {**window, "used_percent": 50}, "secondary": None},
+    )
+    _write_session(
+        sessions / "2026/01/02/b.jsonl",
+        "2026-01-02T00:00:00Z",
+        {"primary": window, "secondary": {"used_percent": 25, "window_minutes": 300}, "plan_type": "pro"},
+    )
+    _write_session(sessions / "2026/01/03/no-limits.jsonl", "2026-01-03T00:00:00Z", None)
+
+    quota = build_provider_quota("codex", await CodexQuotaCollector(sessions).collect())
+    assert quota["plan_type"] == "pro" and quota["available"]
+    primary, secondary = quota["groups"][0]["buckets"]
+    assert (primary["window"], primary["remaining_fraction"]) == ("7d", 0.97)
+    assert (secondary["window"], secondary["remaining_fraction"]) == ("5h", 0.75)
+
+    # After the window resets, the old percentage is no longer reported.
+    later = build_provider_quota(
+        "codex", await CodexQuotaCollector(sessions).collect(), now=NOW + timedelta(days=4)
+    )
+    assert later["groups"][0]["buckets"][0]["remaining_fraction"] is None
+    assert await CodexQuotaCollector(tmp_path / "none").collect() is None
+
+
+class _FakeAdapter:
+    def __init__(self, name: str, ok: bool) -> None:
+        self.provider_name = name
+        self.ok = ok
+
+    async def verify_auth(self, model):
+        return AuthCheckResult(
+            ok=self.ok,
+            provider=self.provider_name,
+            auth_method="fake",
+            billing_mode="subscription",
+            reason=f"{self.provider_name} status",
+        )
+
+
+def _dispatcher(tmp_path: Path) -> AgentDispatcher:
+    cfg = make_test_config(tmp_path / "state", use_mock_models=False)
+    sonnet = cfg.models["claude-sonnet-5-6"]
+    cfg.models["codex"] = type(sonnet)(
+        name="codex", provider="codex_cli", model_id="c", canonical_model_id="c", role="impl"
+    )
+    registry, _ = make_mock_registry(cfg)
+    registry.register(_FakeAdapter("claude_code", True))
+    registry.register(_FakeAdapter("codex_cli", False))
+    dispatcher = AgentDispatcher(cfg, registry=registry)
+    dispatcher.codex_collector = CodexQuotaCollector(tmp_path / "sessions")
+    # Never touch the real CLIs or ~/.codex of the host.
+    dispatcher.account_collector = ProviderAccountCollector(
+        collect_agy=False, claude_binary=None, codex_auth_path=tmp_path / "auth.json"
+    )
+    return dispatcher
+
+
+async def test_overview_and_cost_expose_provider_quotas_and_auth(tmp_path: Path):
+    dispatcher = _dispatcher(tmp_path)
+    _write_log(dispatcher.config.tasks_dir, "past", _claude_line())
+
+    overview = await dispatcher.get_overview()
+    auth = overview["provider_auth"]
+    assert set(auth) == set(overview["provider_quotas"]) == {"antigravity", "claude", "codex"}
+    assert auth["claude"]["ok"] and not auth["codex"]["ok"]
+    assert auth["antigravity"]["auth_method"] == "disabled"
+    assert overview["claude_subscription_auth"]["ok"]
+    assert "antigravity_orchestrator_usage" in overview
+    assert [w["message"] for w in overview["warnings"] if w["code"] == "AUTH_REJECTED"] == ["codex_cli status"]
+    assert _buckets(overview["provider_quotas"]["claude"])["claude-seven_day"]["remaining_fraction"] == 0.62
+    assert overview["provider_quotas"]["codex"]["available"] is False
+    assert overview["provider_quotas"]["codex"]["reason"]
+
+    unchecked = await dispatcher.get_overview(include_live_auth=False)
+    assert unchecked["provider_auth"] is None
+    assert unchecked["provider_quotas"]["claude"]["available"]
+
+    limits = (await dispatcher.get_cost_analytics())["plan_limits_and_resets"]
+    assert limits["providers"]["claude"]["available"]
+    assert limits["claude_plan_quota"]["status"] == "observed"
+    assert "antigravity" in limits and "claude_recent_limit_events" in limits
+    dispatcher.store.close()
+
+
+async def test_antigravity_quota_and_auth_from_agy_usage(tmp_path: Path):
+    dispatcher = _dispatcher(tmp_path)
+    groups = [{"name": "Gemini Models", "buckets": [{"id": "g", "name": "n", "window": "5h", "remaining_fraction": 0.5}]}]
+
+    async def _usage():
+        return {"available": True, "groups": groups, "collected_at": NOW.isoformat()}
+
+    dispatcher._collect_agy_usage = _usage
+    overview = await dispatcher.get_overview()
+    assert overview["provider_auth"]["antigravity"]["ok"]
+    assert overview["provider_quotas"]["antigravity"]["groups"] == groups
+    dispatcher.store.close()
+
+
+async def test_live_quota_event_is_persisted_without_task_telemetry(tmp_path: Path):
+    dispatcher = _dispatcher(tmp_path)
+    events, _ = parse_claude_stream_json_line("no-such-task", _claude_line(), default_model="m")
+    await dispatcher._emit_event(events[0])
+    assert dispatcher.store.get_provider_quota("claude")
+    assert dispatcher.store.get_events("no-such-task") == []
+    dispatcher.store.close()
+
+
+def _jwt(claims: dict) -> str:
+    def part(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    return f"{part({'alg': 'RS256'})}.{part(claims)}.fake-signature"
+
+
+def _write_codex_auth(path: Path, claims: dict) -> list[str]:
+    tokens = {"id_token": _jwt(claims), "access_token": "fake-access-value", "refresh_token": "fake-refresh-value"}
+    path.write_text(json.dumps({"tokens": tokens}), encoding="utf-8")
+    return [*tokens.values(), "fake-signature"]
+
+
+def _fake_cli(path: Path, expected_args: str, output: str) -> str:
+    path.write_text(f"#!/bin/sh\n[ \"$*\" = '{expected_args}' ] || exit 1\ncat <<'OUT'\n{output}\nOUT\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_account_parsing(tmp_path: Path):
+    assert parse_agy_login_status("Signed in as a@example.com (Google OAuth).\n") == "a@example.com"
+    assert parse_agy_login_status("Signed in as some-account.\r\n") == "some-account"
+    assert parse_agy_login_status("Not signed in.") is None
+    assert parse_claude_auth_status('{"loggedIn": true, "email": "c@example.com"}') == "c@example.com"
+    assert parse_claude_auth_status('{"loggedIn": false, "email": "c@example.com"}') is None
+    assert parse_claude_auth_status("not json") is None
+
+    path = tmp_path / "auth.json"
+    assert read_codex_account(path) is None
+    # The last case is a token smuggled into a claim: not an account label.
+    for claims, account in (
+        ({"email": "x@example.com", "name": "X User"}, "x@example.com"),
+        ({"name": "X User"}, "X User"),
+        ({"email": _jwt({})}, None),
+    ):
+        _write_codex_auth(path, claims)
+        assert read_codex_account(path) == account
+    for broken in ("{", "[]", '{"tokens": null}', '{"tokens": {"id_token": "no-dots"}}', '{"tokens": {"id_token": "a.!.c"}}'):
+        path.write_text(broken, encoding="utf-8")
+        assert read_codex_account(path) is None
+
+
+def _fake_account_clis(tmp_path: Path, monkeypatch) -> tuple[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    agy = _fake_cli(bin_dir / "agy", "login --status", "Signed in as a@example.com (Google OAuth).")
+    claude = _fake_cli(bin_dir / "claude", "auth status", '{"loggedIn": true, "email": "c@example.com"}')
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return agy, claude
+
+
+ACCOUNTS = {"antigravity": "a@example.com", "claude": "c@example.com", "codex": "x@example.com"}
+
+
+async def test_account_collector_runs_status_commands_and_caches(tmp_path: Path, monkeypatch):
+    agy, claude = _fake_account_clis(tmp_path, monkeypatch)
+    auth_path = tmp_path / "auth.json"
+    _write_codex_auth(auth_path, {"email": "x@example.com"})
+
+    collector = ProviderAccountCollector(claude_binary=claude, codex_auth_path=auth_path)
+    assert await collector.collect() == ACCOUNTS
+
+    Path(agy).unlink()
+    auth_path.unlink()
+    assert await collector.collect() == ACCOUNTS
+
+    # An email from an auth check that already ran is used without calling the CLI.
+    reused = ProviderAccountCollector(collect_agy=False, claude_binary=None, codex_auth_path=auth_path)
+    assert (await reused.collect(claude_email="known@example.com"))["claude"] == "known@example.com"
+
+
+async def test_overview_and_cost_expose_accounts_without_tokens(tmp_path: Path, monkeypatch):
+    _, claude = _fake_account_clis(tmp_path, monkeypatch)
+    secrets = _write_codex_auth(tmp_path / "auth.json", {"email": "x@example.com"})
+
+    dispatcher = _dispatcher(tmp_path)
+    dispatcher.account_collector = ProviderAccountCollector(
+        claude_binary=claude, codex_auth_path=tmp_path / "auth.json"
+    )
+
+    overview = await dispatcher.get_overview()
+    cost = await dispatcher.get_cost_analytics()
+    for providers in (
+        overview["provider_quotas"],
+        overview["provider_auth"],
+        cost["plan_limits_and_resets"]["providers"],
+    ):
+        assert {name: entry["account"] for name, entry in providers.items()} == ACCOUNTS
+    dumped = json.dumps([overview, cost])
+    assert not any(secret in dumped for secret in secrets)
+    dispatcher.store.close()

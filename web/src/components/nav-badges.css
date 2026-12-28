@@ -1,0 +1,24 @@
+.nav-badge {
+  flex: none;
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 10px;
+  text-align: center;
+  font: 650 11px/17px var(--sans);
+  font-variant-numeric: tabular-nums;
+  color: var(--bg);
+}
+
+.nav-badge-ready { background: var(--ready); }
+.nav-badge-error { background: var(--fail); }
+.nav-badge-new { background: var(--accent); }
+
+.artifact-unread-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--accent);
+}

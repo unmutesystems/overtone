@@ -1,0 +1,205 @@
+# Overtone Configuration
+# Location: ~/.config/overtone/config.yaml
+# Override via environment variable: OVERTONE_CONFIG
+
+state_dir: ~/.local/share/overtone/state
+
+# Concurrency controls (supports up to 20 concurrent agents)
+max_concurrency: 10
+max_concurrency_limit: 20
+max_concurrency_per_project: 4
+
+# Execution defaults
+default_timeout_seconds: 1800
+default_max_retries: 1
+retry_backoff_seconds: 5.0
+poll_interval_seconds: 0.25
+
+# Local HTTP / GUI daemon (binds to localhost only by default)
+server:
+  host: "127.0.0.1"
+  port: 8798
+  # Set to your Tailscale Serve URL (e.g. "https://<machine>.<tailnet>.ts.net") when exposing remotely.
+  public_url: "http://127.0.0.1:8798"
+
+# Telemetry (strictly passive — zero LLM calls, AI log summarization disabled)
+telemetry:
+  passive_only: true
+  ai_summary_enabled: false
+  collect_agy_usage: true
+  agy_usage_cache_seconds: 60
+
+# Billing & authentication safety policy
+billing:
+  prefer_subscription: true
+  allow_paid_api: false
+  allow_auto_fallback_to_paid: false
+  stop_on_usage_limit: true
+  wait_and_resume_on_rate_limit: true
+  extra_usage_check_url: "https://claude.ai/settings/usage"
+  # Optional user-entered fixed monthly subscription costs (null = untracked)
+  subscription_fixed_monthly_usd:
+    claude_code: null
+    antigravity: null
+    codex_cli: null
+
+# Reference API list prices (USD per 1M tokens) used ONLY for "Estimated API Equivalent Cost"
+# Never confused with actual PAYG billing or subscription fixed fees.
+pricing_reference_usd_per_mtok:
+  claude-fable-5-2:
+    input: 15.0
+    output: 75.0
+    cache_read: 1.5
+    cache_creation: 18.75
+  claude-opus-5-6:
+    input: 15.0
+    output: 75.0
+    cache_read: 1.5
+    cache_creation: 18.75
+  claude-sonnet-5-6:
+    input: 3.0
+    output: 15.0
+    cache_read: 0.3
+    cache_creation: 3.75
+  claude-haiku-5-5:
+    input: 0.8
+    output: 4.0
+    cache_read: 0.08
+    cache_creation: 1.0
+  deepseek-reasoner:
+    input: 0.55
+    output: 2.19
+    cache_read: 0.14
+    cache_creation: 0.55
+
+# NOTE: the gpt-* prices below are unverified placeholders. Check the official OpenAI
+# price list and override them; they only affect the "Estimated API Equivalent Cost".
+  gpt-6.3-astra:
+    input: 5.0
+    output: 30.0
+    cache_read: 0.5
+    cache_creation: 0.0
+  gpt-6.2-sol:
+    input: 2.0
+    output: 12.0
+    cache_read: 0.2
+    cache_creation: 0.0
+  gpt-6-luna:
+    input: 0.25
+    output: 2.0
+    cache_read: 0.025
+    cache_creation: 0.0
+
+# Codex CLI adapter configuration (ChatGPT subscription auth only)
+codex_cli:
+  binary: codex
+  auth_check_timeout_seconds: 15
+  graceful_shutdown_seconds: 10
+  # Sandbox for write tasks: danger-full-access | workspace-write (read_only tasks always use read-only)
+  sandbox: danger-full-access
+
+# Claude Code CLI adapter configuration
+claude_code:
+  binary: claude
+  setting_sources: "project,local"
+  strict_mcp_config: true
+  permission_mode_edit: "acceptEdits"
+  permission_mode_readonly: "plan"
+  permission_prompts: "none"
+  allowed_tools_edit:
+    - Read
+    - Edit
+    - Write
+    - Glob
+    - Grep
+    - Bash
+  allowed_tools_readonly:
+    - Read
+    - Glob
+    - Grep
+  disallowed_tools:
+    - "Bash(git push*)"
+    - "Bash(git remote set-url*)"
+    - "Bash(gh pr create*)"
+    - "Bash(gh release*)"
+  auth_check_timeout_seconds: 15
+  graceful_shutdown_seconds: 10
+
+# Model catalog & role routing (customizable without code changes)
+# Keys are official model IDs; there are no aliases.
+models:
+  claude-fable-5-2:
+    provider: claude_code
+    model_id: claude-fable-5-2
+    canonical_model_id: claude-fable-5-2
+    role: "高度な設計・アーキテクチャ・複雑な意思決定・根本原因分析"
+    effort: high
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: claude.ai
+    allowed_api_providers:
+      - firstParty
+
+  claude-opus-5-6:
+    provider: claude_code
+    model_id: claude-opus-5-6
+    canonical_model_id: claude-opus-5-6
+    role: "難易度の高い実装・技術判断・技術レビュー"
+    effort: high
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: claude.ai
+    allowed_api_providers:
+      - firstParty
+
+  claude-sonnet-5-6:
+    provider: claude_code
+    model_id: claude-sonnet-5-6
+    canonical_model_id: claude-sonnet-5-6
+    role: "通常実装・テスト・不具合修正"
+    effort: medium
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: claude.ai
+    allowed_api_providers:
+      - firstParty
+
+  gpt-6.3-astra:
+    provider: codex_cli
+    model_id: gpt-6.3-astra
+    canonical_model_id: gpt-6.3-astra
+    role: "フロントエンドUI・セカンドオピニオン"
+    effort: medium
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: chatgpt
+
+  gpt-6.2-sol:
+    provider: codex_cli
+    model_id: gpt-6.2-sol
+    canonical_model_id: gpt-6.2-sol
+    role: "Claude利用制限時の範囲限定タスクの代替"
+    effort: medium
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: chatgpt
+
+  gpt-6-luna:
+    provider: codex_cli
+    model_id: gpt-6-luna
+    canonical_model_id: gpt-6-luna
+    role: "非コードのバッチ処理・分類・トリアージ"
+    effort: low
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: chatgpt
+
+  deepseek-reasoner:
+    provider: deepseek
+    model_id: deepseek-reasoner
+    canonical_model_id: deepseek-reasoner
+    role: "将来的な低コスト実行基盤（初期無効・ユーザー明示許可時のみ）"
+    enabled: false
+    billing_mode: api_payg
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: "https://api.deepseek.com"

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "overtone"
+version = "0.2.0"
+description = "Overtone: Independent multi-model AI coding agent orchestration platform & operations dashboard"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.9.0",
+    "pyyaml>=6.0",
+    "httpx>=0.28",
+    "starlette>=0.39",
+    "uvicorn>=0.31",
+    "websockets>=14.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/unmutesystems/overtone"
+Repository = "https://github.com/unmutesystems/overtone"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+overtone = "overtone.cli:main"
+overtone-mcp = "overtone.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+overtone = ["assets/**/*", "assets/*", "defaults/*", "web_dist/**/*", "web_dist/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src", "."]
+testpaths = ["tests"]
