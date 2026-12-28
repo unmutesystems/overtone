@@ -245,12 +245,37 @@ async def test_uploads_keep_bytes_and_names_and_guard_size(
         clipboard = await upload(content_base64="data:image/png;base64,aGk=")
         assert clipboard.json()["local_path"].endswith(".png")
         assert (await upload(content_base64="!!!")).status_code == 400
+        assert terminals_mod.MAX_UPLOAD_BYTES is None
+
+        # Raw binary streaming upload (used by Web UI for arbitrarily large local files).
+        streamed = await client.post(
+            "/api/terminals/uploads",
+            content=data,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Upload-Filename": "demo%20video.mp4",
+                "X-Upload-Mime-Type": "video/mp4",
+            },
+        )
+        assert streamed.status_code == 201
+        streamed_path = Path(streamed.json()["local_path"])
+        assert streamed_path.parent == uploads and streamed_path.read_bytes() == data
+        assert streamed_path.name.split("-", 1)[1] == "demo_video.mp4"
+        assert (
+            await client.post("/api/terminals/uploads", content=b"", headers={"Content-Type": "application/octet-stream"})
+        ).status_code == 400
 
         monkeypatch.setattr(terminals_mod, "MAX_UPLOAD_BYTES", 8)
         assert (await upload(content_base64=base64.b64encode(b"12345678").decode())).status_code == 201
         r = await upload(content_base64=base64.b64encode(b"123456789").decode())
         assert r.status_code == 413 and r.json()["error_code"] == "UPLOAD_TOO_LARGE"
-        assert len(list(uploads.iterdir())) == 9
+        r_stream = await client.post(
+            "/api/terminals/uploads",
+            content=b"123456789",
+            headers={"Content-Type": "application/octet-stream", "X-Upload-Filename": "big.bin"},
+        )
+        assert r_stream.status_code == 413 and r_stream.json()["error_code"] == "UPLOAD_TOO_LARGE"
+        assert len(list(uploads.iterdir())) == 10
 
 
 async def test_uploads_list_serve_and_delete(dispatcher: AgentDispatcher) -> None:

@@ -11,7 +11,7 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import uvicorn
 from starlette.applications import Starlette
@@ -34,6 +34,7 @@ from overtone.terminals import (
     resolve_peek_path,
     resolve_upload,
     upload_file,
+    upload_file_stream,
     upload_metadata,
 )
 from overtone.transcripts import DEFAULT_LIMIT, read_transcript, resolve_terminal_titles
@@ -141,14 +142,15 @@ INLINE_IMAGE_TYPES = {
 }
 
 
-async def _read_json_object(request: Request) -> dict[str, Any]:
-    """JSON object body with a size cap. Requiring the JSON content type blocks cross-site form posts."""
+async def _read_json_object(request: Request, *, enforce_limit: bool = True) -> dict[str, Any]:
+    """JSON object body with an optional size cap. Requiring the JSON content type blocks cross-site form posts."""
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         raise ValueError("INVALID_REQUEST: Content-Type must be application/json.")
     body = bytearray()
+    limit = MAX_ARTIFACT_BODY_BYTES if enforce_limit else None
     async for chunk in request.stream():
         body.extend(chunk)
-        if len(body) > MAX_ARTIFACT_BODY_BYTES:
+        if limit is not None and len(body) > limit:
             raise ValueError("ATTACHMENT_TOO_LARGE: request body is too large.")
     try:
         data = json.loads(bytes(body))
@@ -742,8 +744,17 @@ def _remote_client_routes(cfg: DispatcherConfig, disp: AgentDispatcher) -> list[
         if request.method != "POST":
             items = list_uploads(cfg.state_dir)
             return JSONResponse({"count": len(items), "uploads": items})
-        body = await _read_json_object(request)
-        result = upload_file(cfg.state_dir, body.get("filename"), body.get("content_base64"), body.get("mime_type"))
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type == "application/octet-stream":
+            raw_name = request.headers.get("x-upload-filename")
+            filename = unquote(raw_name) if raw_name else None
+            mime_type = request.headers.get("x-upload-mime-type") or None
+            result = await upload_file_stream(cfg.state_dir, request.stream(), filename=filename, mime_type=mime_type)
+            return JSONResponse(result, status_code=201)
+        body = await _read_json_object(request, enforce_limit=False)
+        result = await asyncio.to_thread(
+            upload_file, cfg.state_dir, body.get("filename"), body.get("content_base64"), body.get("mime_type")
+        )
         return JSONResponse(result, status_code=201)
 
     async def api_terminal_upload_file(request: Request) -> Response:

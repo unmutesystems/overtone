@@ -170,12 +170,16 @@ export const api = {
     fetchJson<{ deleted: boolean; filename: string; freed_bytes: number }>(
       `/api/terminals/uploads/${encodeURIComponent(filename)}`, { method: "DELETE" }
     ),
-  uploadTerminalFile: (body: { filename?: string; content_base64: string; mime_type?: string }) =>
-    fetchJson<TerminalUploadItem>("/api/terminals/uploads", {
+  uploadTerminalFile: (file: File) => {
+    const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
+    if (file.name) headers["X-Upload-Filename"] = encodeURIComponent(file.name);
+    if (file.type) headers["X-Upload-Mime-Type"] = file.type;
+    return fetchJson<TerminalUploadItem>("/api/terminals/uploads", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+      headers,
+      body: file,
+    });
+  },
   terminalSocketUrl: (terminalId: string) =>
     `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws/terminals/${encodeURIComponent(terminalId)}`,
   usageExportUrl: (format: "csv" | "json") => `/api/analytics/usage/export?format=${format}`,

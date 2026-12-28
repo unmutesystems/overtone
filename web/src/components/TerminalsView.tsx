@@ -53,7 +53,6 @@ function rowLabels(rows: { session: TerminalSession }[], projectLabel: string): 
 
 const PRESET_KEY = "overtone.terminal.preset";
 const CWD_KEY = "overtone.terminal.cwd";
-const MAX_FILE_BYTES = 15 * 1024 * 1024;
 const PATH_CHIP_LIMIT = 12;
 /** Route id of the launcher; real ids start with "term-". */
 const NEW = "new";
@@ -102,18 +101,6 @@ function RenameInput({ initial, onDone }: {
       onKeyDown={handleKey}
     />
   );
-}
-
-function toBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const url = String(reader.result);
-      resolve(url.includes(",") ? url.slice(url.indexOf(",") + 1) : "");
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("Could not read file"));
-    reader.readAsDataURL(file);
-  });
 }
 
 /** Paths are typed as-is unless a shell would split or expand them. */
@@ -487,15 +474,10 @@ export function TerminalsView({
   const uploadFiles = useCallback(async (files: File[]) => {
     const paths: string[] = [];
     const failures: string[] = [];
-    // One at a time keeps the order and avoids holding many base64 copies in memory.
+    // Upload one at a time to preserve order and stream directly to disk without a size cap.
     for (const file of files) {
       try {
-        if (file.size > MAX_FILE_BYTES) throw new Error("File exceeds 15 MiB");
-        const result = await api.uploadTerminalFile({
-          filename: file.name || undefined,
-          content_base64: await toBase64(file),
-          mime_type: file.type || "application/octet-stream",
-        });
+        const result = await api.uploadTerminalFile(file);
         paths.push(result.local_path);
         refreshUploads();
       } catch (e) {

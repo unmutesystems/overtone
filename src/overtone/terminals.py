@@ -32,7 +32,7 @@ import uuid
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import quote, unquote
 
 from overtone.config import DispatcherConfig
@@ -45,7 +45,7 @@ logger = logging.getLogger("overtone")
 PRESETS = ("shell", "agy", "claude", "codex")
 HISTORY_LIMIT_BYTES = 128 * 1024
 MAX_SESSIONS = 32
-MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_UPLOAD_BYTES: int | None = None
 # agy draws inline by default, so scrolling back never loads older turns; this selects its full-screen TUI
 # for Overtone sessions only, leaving the user's own settings.json untouched.
 AGY_SETTINGS_OVERRIDE = '{"altScreenMode": "always"}'
@@ -80,27 +80,11 @@ _MIME_EXTENSIONS = {
 _IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
 
-def upload_file(
+def _open_upload_file(
     state_dir: Path,
     filename: str | None,
-    content_base64: str,
     mime_type: str | None = None,
-) -> dict[str, Any]:
-    """Save a base64 payload (optionally a data: URL) under state_dir/uploads/ and return its metadata."""
-    if not isinstance(content_base64, str) or not content_base64:
-        raise ValueError("INVALID_REQUEST: 'content_base64' must be a non-empty string.")
-    if content_base64.startswith("data:"):
-        header, _, content_base64 = content_base64.partition(",")
-        mime_type = mime_type or header[5:].split(";")[0]
-    if len(content_base64) > MAX_UPLOAD_BYTES * 3 // 2:
-        raise ValueError("UPLOAD_TOO_LARGE: file exceeds the 15 MiB limit.")
-    try:
-        data = base64.b64decode("".join(content_base64.split()), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError("INVALID_REQUEST: 'content_base64' is not valid base64.") from exc
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise ValueError("UPLOAD_TOO_LARGE: file exceeds the 15 MiB limit.")
-
+) -> tuple[Path, int]:
     # The path gets pasted into a CLI prompt, so keep it free of spaces and shell metacharacters.
     base = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     stem, ext = os.path.splitext(base)
@@ -118,9 +102,63 @@ def upload_file(
     upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = upload_dir / f"{uuid.uuid4().hex[:12]}-{stem}{ext}"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return path, fd
+
+
+def upload_file(
+    state_dir: Path,
+    filename: str | None,
+    content_base64: str,
+    mime_type: str | None = None,
+) -> dict[str, Any]:
+    """Save a base64 payload (optionally a data: URL) under state_dir/uploads/ and return its metadata."""
+    if not isinstance(content_base64, str) or not content_base64:
+        raise ValueError("INVALID_REQUEST: 'content_base64' must be a non-empty string.")
+    if content_base64.startswith("data:"):
+        header, _, content_base64 = content_base64.partition(",")
+        mime_type = mime_type or header[5:].split(";")[0]
+    if MAX_UPLOAD_BYTES is not None and len(content_base64) > MAX_UPLOAD_BYTES * 3 // 2:
+        raise ValueError(f"UPLOAD_TOO_LARGE: file exceeds the {MAX_UPLOAD_BYTES} byte limit.")
+    try:
+        data = base64.b64decode("".join(content_base64.split()), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("INVALID_REQUEST: 'content_base64' is not valid base64.") from exc
+    if MAX_UPLOAD_BYTES is not None and len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"UPLOAD_TOO_LARGE: file exceeds the {MAX_UPLOAD_BYTES} byte limit.")
+
+    path, fd = _open_upload_file(state_dir, filename, mime_type)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
     return _upload_info(path, path.stat())
+
+
+async def upload_file_stream(
+    state_dir: Path,
+    chunks: AsyncIterator[bytes],
+    filename: str | None = None,
+    mime_type: str | None = None,
+) -> dict[str, Any]:
+    """Stream raw bytes directly into state_dir/uploads/ without buffering the whole file in memory."""
+    path, fd = _open_upload_file(state_dir, filename, mime_type)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if MAX_UPLOAD_BYTES is not None and total > MAX_UPLOAD_BYTES:
+                    raise ValueError(f"UPLOAD_TOO_LARGE: file exceeds the {MAX_UPLOAD_BYTES} byte limit.")
+                await asyncio.to_thread(fh.write, chunk)
+        if total == 0:
+            raise ValueError("INVALID_REQUEST: upload body must not be empty.")
+        return _upload_info(path, path.stat())
+    except BaseException:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _upload_info(path: Path, info: os.stat_result) -> dict[str, Any]:
