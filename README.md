@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.ja.md">日本語</a>
+  <a href="https://unmute.systems/overtone"><strong>Website</strong></a> · <strong>English</strong> · <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">

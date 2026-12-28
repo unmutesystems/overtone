@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/unmutesystems/overtone"
+Homepage = "https://unmute.systems/overtone"
 Repository = "https://github.com/unmutesystems/overtone"
 
 [project.optional-dependencies]
