@@ -143,7 +143,7 @@ Agents can publish **sandboxed interactive HTML or Markdown Artifacts** — such
 ---
 
 ### 3. Unlimited Local Attachments
-Drag and drop or `Ctrl+V` screenshots, screen recordings, PDFs, or archives directly into any terminal. Files stream straight to disk as raw binary with **no arbitrary 15 MiB cap**, automatically insert their local path into your prompt, and stay browsable in the **Attachments** right pane.
+Drag and drop or `Ctrl+V` screenshots, screen recordings, PDFs, or archives directly into any terminal. Files stream straight to disk as raw binary with **no artificial file size cap**, automatically insert their local path into your prompt, and stay browsable in the **Attachments** right pane.
 
 ---
 
