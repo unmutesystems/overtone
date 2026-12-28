@@ -1,95 +1,110 @@
-# Overtone
+<p align="center">
+  <img src="web/public/icon.svg" alt="Overtone" width="76" height="76" />
+</p>
 
-**Overtone** は、Google Antigravity CLI（`agy`）や Claude Code（`claude`）・Codex CLI（`codex`）を横断的に管理・並列実行・操作できるローカルマルチエージェント基盤＆Web / PWA コックピットです。
+<h1 align="center">Overtone</h1>
 
-任意の Git リポジトリで通常どおり `agy` を起動して指示するだけで、タスク分解・モデル選定・Git worktree 隔離実行・成果物検証・トークン/コスト監視まで一貫して行えます。Web UI（PWA）からは永続 PTY ターミナル・Markdown Reader・ファイルプレビュー・インタラクティブ Artifact までまとめて操作できます。
+<p align="center">
+  <strong>A Self-Hosted, Multi-Model Agentic Development Environment (ADE)</strong><br />
+  Orchestrate <b>Antigravity (Gemini)</b>, <b>Claude Code</b>, and <b>Codex CLI</b> across multiple repositories from one zero-SSH Web / PWA cockpit.
+</p>
 
----
+<p align="center">
+  <strong>English</strong> · <a href="README.ja.md">日本語</a>
+</p>
 
-## 主な機能
-
-- **Terminals（永続 PTY ＆ 3 ペイン）**
-  - `pty_daemon` サイドカーにより HTTP サーバー再起動後もセッションを維持
-  - プロジェクト別グルーピング＋会話タイトル自動表示・ドラッグ並び替え
-  - 応答待ち（緑）のクリック可能トースト通知＆FIFO 待ち行列ジャンプ（`Next (N)` / `Alt+]`）
-  - 右ペイン切替：**Reader**（`agy` / `claude` / `codex` のリアルタイム Markdown→HTML 表示＆ファイル Peek）・**Files**（プロジェクトファイル閲覧・シンタックスハイライト・PDF/画像/動画/HTML プレビュー・パンくず移動）・**Attachments**・**Artifact**・**Shell**（ドック＋スピンアウト）
-- **Artifacts（確認資料・意思決定フォーム）**
-  - Markdown / サンドボックス HTML のインタラクティブフォーム・ファイル添付・アーカイブ
-  - 回答送信時に紐づくエージェントターミナルへ自動通知
-- **Orchestration & Usage**
-  - 最大 20 並列（プロジェクト別同時実行数制御）、3 段階委譲（直接／軽量直編集 `use_worktree=false`／Git worktree 隔離 `use_worktree=true`）
-  - パッシブ Telemetry（LLM 呼び出しゼロ）、利用制限時の安全な待機・自動再開（有料 API 無断切替禁止）
-- **PWA ＆ テーマ対応**
-  - OS 連動ダーク／ライトモード（`System` / `Light` / `Dark` 切替）＆新ビルド検知の `Reload` トースト
+<p align="center">
+  <img src="docs/media/orchestration.gif" alt="Overtone multi-model parallel orchestration across repositories" width="960" />
+</p>
 
 ---
 
-## クイックスタート（Linux / macOS / WSL2）
+## Why Overtone?
 
-### 前提環境
-- **OS**: Linux / macOS / Windows の **WSL2（Ubuntu 等）**（※Linux PTY を使用するため、Windows は WSL2 内で実行してください）
-- **必須ツール**: Python 3.11+、Git、Node.js（`npm` — Web UI ビルド用）
-- **エージェント CLI**（使うものだけで OK）:
-  - `agy`（Google Antigravity CLI）
-  - `claude`（Claude Code CLI — `claude.ai` サブスクリプションログイン）
-  - `codex`（OpenAI Codex CLI — ChatGPT サブスクリプションログイン）
+Overtone is a **pro-grade Agentic Development Environment (ADE)** built for engineers who run multiple coding agents across real projects on their own machine.
 
-### 1. インストール
+### Built for Self-Hosted Dev Machines — Zero SSH Needed
+If you have a **Linux workstation / home server / WSL2 box** reachable over `localhost` or **Tailscale**, Overtone gives you a full browser & PWA cockpit over HTTP(S). Launch persistent agent terminals, inspect files, run shells, and review deliverables directly from your laptop or phone — **without opening SSH**.
+
+### No Vendor Lock-In. No Cloud Sandbox Walls.
+Compared to single-vendor cloud workspaces (such as Claude Projects or cloud sandboxes):
+
+- **Let every model do what it does best**: Route architecture and root-cause analysis to **Claude Fable**, heavy implementation and code review to **Claude Opus / Sonnet**, and frontend UI craft or second opinions to **GPT-6.3 Astra** — coordinated seamlessly from **Antigravity (Gemini)** via a lean MCP harness.
+- **Runs directly on your real host**: No artificial cloud sandbox restrictions. Your agents work directly with your real Git repositories, local databases, Docker containers, private CLIs, and full local toolchain — isolated safely per task using Git worktrees.
+- **Multi-project throughput & balanced quota efficiency**: Managing multiple repositories in parallel becomes effortless (per-project concurrency limits, green ready-toasts, and `Alt+]` FIFO queue jumping). Spreading work across **Antigravity + Claude + Codex** subscriptions keeps weekly and 5-hour quotas balanced instead of burning through a single vendor's limit.
+- **Interactive verification with direct agent write-back**: Have agents publish interactive HTML/Markdown verification sheets and checklists in **Artifacts**. When you check items off and submit your decision, Overtone **writes your response straight back into the linked agent terminal** so the agent immediately resumes with zero copy-paste.
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **OS**: Linux, macOS, or **WSL2** on Windows (uses native Linux PTYs)
+- **Tools**: `python3` (3.11+), `git`, `node` / `npm` (for building the Web UI)
+- **Agent CLIs** (install whichever ones you use):
+  - `agy` — Google Antigravity CLI
+  - `claude` — Claude Code CLI (`claude.ai` subscription login)
+  - `codex` — OpenAI Codex CLI (ChatGPT subscription login)
+
+### 1. One-Line Install
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/unmutesystems/overtone/main/install.sh | sh
+```
+
+<details>
+<summary>Or install from a local Git clone / uninstall</summary>
+
+```sh
+# Local checkout install
 git clone https://github.com/unmutesystems/overtone.git
 cd overtone
 ./install.sh
+
+# Safe manifest-based uninstall (preserves your config & history)
+curl -fsSL https://raw.githubusercontent.com/unmutesystems/overtone/main/install.sh | sh -s -- uninstall
 ```
 
-`~/.local/bin` が `PATH` に入っていない場合は `~/.bashrc` または `~/.zshrc` に追記してください：
+</details>
+
+If `~/.local/bin` is not on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or `~/.zshrc`.
+
+What `install.sh` sets up (without modifying your existing `AGENTS.md`):
+- Isolated runtime & manifest: `~/.local/share/overtone/`
+- User config: `~/.config/overtone/config.yaml`
+- CLI entrypoint: `~/.local/bin/overtone`
+- Antigravity integration: MCP server `overtone`, lean always-on rule (`~/.gemini/config/rules/overtone.md`), and on-demand workflow skill (`~/.gemini/config/skills/overtone/SKILL.md`)
+
+### 2. Start the Cockpit
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
+overtone status   # verify Antigravity integration & Claude / Codex subscription auth
+overtone start    # start local Dispatcher & Web/PWA server at http://127.0.0.1:8798
 ```
 
-インストール先と管理ファイル：
-- 実行環境・状態・マニフェスト: `~/.local/share/overtone/`
-- ユーザー設定: `~/.config/overtone/config.yaml`
-- CLI コマンド: `~/.local/bin/overtone`
-- Antigravity 統合（既存 `AGENTS.md` は変更しません）:
-  - MCP Server: `overtone`（`~/.gemini/config/mcp_config.json` に安全マージ）
-  - Always-on Rule: `~/.gemini/config/rules/overtone.md`
-  - Skill: `~/.gemini/config/skills/overtone/SKILL.md`
+Open **`http://127.0.0.1:8798`** in Chrome or Edge. Because browsers treat `127.0.0.1` / `localhost` as a secure context, **PWA installation, Web Notifications, and clipboard paste work out of the box with no HTTPS proxy required**.
 
-### 2. 起動とブラウザ／PWA での利用
+- **WSL2 tip**: Run `overtone start` inside WSL2 and open `http://127.0.0.1:8798` directly from Windows Chrome/Edge (keep Git repos under WSL2's `~/` rather than `/mnt/c/` for fast worktrees).
+
+### 3. Remote Access via Tailscale Serve (No Caddy / Reverse Proxy Required)
+
+Access your dev server from another PC or phone with automatic HTTPS in one command:
 
 ```sh
-overtone status   # インストール・認証状態の確認
-overtone start    # デーモン＆Web UI 起動 (http://127.0.0.1:8798)
-```
-
-ブラウザ（Chrome / Edge）で **`http://127.0.0.1:8798`** を開くだけで利用できます。
-- Chrome / Edge は `127.0.0.1` / `localhost` をセキュアコンテキスト扱いするため、**HTTPS プロキシ（Caddy 等）なしでも PWA インストール・Web 通知・クリップボード貼り付けがそのまま動作します**。
-
-### 3. WSL2 で使う場合のポイント
-- WSL2 内で `overtone start` を実行すると、自動ポートフォワーディングにより **Windows 側の Chrome / Edge からそのまま `http://127.0.0.1:8798` で開いて PWA インストールできます**。
-- Git worktree の性能確保のため、作業リポジトリは `/mnt/c/...` ではなく **WSL2 内のホーム配下（`~/...`）** に置いてください。
-
-### 4. スマホ・別 PC から Tailscale 経由でアクセスする（Caddy 不要）
-
-リバースプロキシ（Caddy 等）を立てなくても、Tailscale 標準の **`tailscale serve`** 1 コマンドで自動 HTTPS 証明書付き公開ができます：
-
-```sh
-# Linux / macOS（または WSL2 内で Tailscale を動かしている場合）
+# Linux / macOS (or Tailscale inside WSL2)
 tailscale serve --bg 8798
 
-# WSL2 の Overtone を Windows 側 Tailscale から公開する場合（PowerShell）
+# Exposing WSL2 Overtone via Windows Tailscale (PowerShell)
 tailscale serve --bg http://127.0.0.1:8798
 ```
 
-表示された URL（例: `https://<マシン名>.<tailnet名>.ts.net`）を `~/.config/overtone/config.yaml` に設定して再起動します：
+Set the resulting `https://<machine>.<tailnet>.ts.net` URL in `~/.config/overtone/config.yaml` and restart:
 
 ```yaml
 server:
   host: "127.0.0.1"
   port: 8798
-  public_url: "https://<マシン名>.<tailnet名>.ts.net"
+  public_url: "https://<machine>.<tailnet>.ts.net"
 ```
 
 ```sh
@@ -98,55 +113,112 @@ overtone stop && overtone start
 
 ---
 
-## モデル構成と課金・認証安全設計
+## Core Capabilities
 
-`model` には正式モデル ID をそのまま指定します（エイリアスなし）。
+### Auto-Orchestration & Lightweight Harness
+Just open `agy` in any Git repository and describe your goal. Overtone's lean always-on rule (~1.8 KB) and on-demand `SKILL.md` guide the orchestrator to choose between **direct edits**, **lightweight delegation (`use_worktree=false`)**, and **isolated Git worktree parallelism (`use_worktree=true`)** — up to 20 concurrent agents with SSE completion waiting (`overtone wait`), multi-project tag filtering, and live telemetry drawers.
 
-| モデル ID | 主な役割 | 初期状態 | 課金方式 |
+<p align="center">
+  <img src="docs/media/orchestration.png" alt="Orchestration graph showing parallel Claude and Codex agents across multiple projects" width="960" />
+</p>
+
+---
+
+### 1. Reader — Live Markdown Transcript Viewer
+Follow `agy`, `claude`, and `codex` conversations in clean rendered Markdown→HTML alongside the raw PTY terminal. Includes one-click **Copy** buttons on code snippets and clickable file/artifact links that peek directly in the right pane.
+
+<p align="center">
+  <img src="docs/media/reader.png" alt="3-pane Terminals view with live Markdown Reader right pane" width="960" />
+</p>
+
+---
+
+### 2. Interactive Artifacts — Verification Sheets & Agent Write-Back
+Agents can publish **sandboxed interactive HTML or Markdown Artifacts** — such as live UI comparisons, architecture decision matrices, or QA verification checklists — using the built-in `window.overtone` bridge. When you check off items and click **Submit**, Overtone records your decision and **automatically notifies the linked agent terminal** to keep going.
+
+<p align="center">
+  <img src="docs/media/artifact-review.gif" alt="Interactive HTML Artifact theme preview, verification checklist, and automatic agent terminal notification" width="960" />
+</p>
+
+---
+
+### 3. Unlimited Local Attachments
+Drag and drop or `Ctrl+V` screenshots, screen recordings, PDFs, or archives directly into any terminal. Files stream straight to disk as raw binary with **no arbitrary 15 MiB cap**, automatically insert their local path into your prompt, and stay browsable in the **Attachments** right pane.
+
+---
+
+### 4. Project Files Browser & File Peek
+Inspect your repository without leaving the browser. The **Files** right pane provides a full directory tree, clickable parent-directory breadcrumbs, lazy-loaded syntax highlighting, and inline previews for Markdown, PDF, images, and video.
+
+<p align="center">
+  <img src="docs/media/files-viewer.png" alt="Project Files right pane with syntax-highlighted Python code alongside an active agent terminal" width="960" />
+</p>
+
+---
+
+### 5. Docked Shell & Instant Spin-Out
+Need to run tests, inspect `git log`, or boot a local dev server? Click the **Shell** button in any terminal header to open a shell right beside your agent in the exact same project directory. Click **Maximize** to spin it out into its own persistent terminal session — surviving HTTP restarts via the `pty_daemon` sidecar.
+
+<p align="center">
+  <img src="docs/media/shell-and-spinout.gif" alt="Opening a docked project Shell beside the agent, starting a local server, and spinning it out" width="960" />
+</p>
+
+---
+
+### 6. Multi-Provider Quotas & Subscription Safety
+Monitor **Antigravity (Gemini)**, **Claude (`claude.ai`)**, and **Codex (ChatGPT)** subscription quotas side by side. Overtone strips pay-as-you-go API key environment variables from subagent processes, verifies subscription login before execution, **never silently falls back to paid APIs**, and cleanly waits and auto-resumes when a rate limit is hit.
+
+<p align="center">
+  <img src="docs/media/usage-quotas.png" alt="3-provider quota gauges and strict subscription-only billing policy" width="960" />
+</p>
+
+---
+
+## Default Model Routing
+
+Models use official versioned IDs directly (customizable in `~/.config/overtone/config.yaml`):
+
+| Model ID | Role | Default | Billing Mode |
 |---|---|---|---|
-| `claude-fable-5-2` | 高度な設計・アーキテクチャ・複雑な意思決定・根本原因分析 | 有効 | `claude.ai` サブスク |
-| `claude-opus-5-6` | 難易度の高い実装・技術判断・技術レビュー | 有効 | `claude.ai` サブスク |
-| `claude-sonnet-5-6` | 通常実装・テスト・不具合修正 | 有効 | `claude.ai` サブスク |
-| `gpt-6.3-astra` | フロントエンド UI・セカンドオピニオン | 有効 | ChatGPT サブスク |
-| `gpt-6.2-sol` | Claude 利用制限中の範囲限定タスク代替 | 有効 | ChatGPT サブスク |
-| `gpt-6-luna` | 非コードのバッチ処理・分類・トリアージ | 有効 | ChatGPT サブスク |
-| `deepseek-reasoner` | 将来的な低コスト実行基盤 | **無効** | API 従量課金 |
-| `claude-api-sonnet` | Claude API 従量課金枠 | **無効** | API 従量課金 |
-
-- 子プロセス環境から `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 等の従量課金環境変数を除去し、実行前に `claude auth status`（`authMethod == "claude.ai"`）および `codex login status`（`Logged in using ChatGPT`）を検証します。
-- 利用制限到達時は `rate_limited` として待機し、リセット時刻到達後に自動再開します。有料 API への自動フォールバックは一切行いません。
-- Codex の書き込みタスクは既定で `danger-full-access` sandbox、`read_only=true` は常に `read-only` sandbox で実行します（`config.yaml` の `codex_cli.sandbox` で変更可）。
+| `claude-fable-5-2` | Architecture, complex design decisions, root-cause analysis | Enabled | `claude.ai` subscription |
+| `claude-opus-5-6` | High-difficulty implementation, technical review | Enabled | `claude.ai` subscription |
+| `claude-sonnet-5-6` | Standard implementation, tests, bug fixes | Enabled | `claude.ai` subscription |
+| `gpt-6.3-astra` | Frontend UI, interactive HTML Artifacts, second opinions | Enabled | ChatGPT subscription |
+| `gpt-6.2-sol` | Scoped fallback tasks when Claude is rate-limited | Enabled | ChatGPT subscription |
+| `gpt-6-luna` | Non-code batching, classification, triage | Enabled | ChatGPT subscription |
+| `deepseek-reasoner` | Optional low-cost API execution | **Disabled** | Pay-as-you-go API |
 
 ---
 
-## 管理 CLI コマンド
+## CLI Reference
 
-| コマンド | 機能 |
+| Command | Description |
 |---|---|
-| `overtone install` | 設定・MCP・Always-on Rule・Skill・CLI リンクをインストール |
-| `overtone enable` / `disable` | 設定・履歴を保持したまま Antigravity 統合を有効化／無効化 |
-| `overtone start` / `stop` | Overtone Dispatcher & GUI HTTP サーバーの起動／停止（`pty_daemon` は維持） |
-| `overtone status` | インストール・デーモン・Antigravity 統合・Claude / Codex 認証・タスク件数を表示 |
-| `overtone gui` | GUI サーバーを起動してブラウザを開く |
-| `overtone agents` / `tasks` | エージェント／タスク一覧とトークン消費を表示 |
-| `overtone usage` | 使用量サマリー・軸別集計（`--group-by`）・CSV 出力（`--export csv`） |
-| `overtone logs [task_id]` | タスクの Telemetry イベント・生ログ（`--raw`）、またはデーモンログを表示 |
-| `overtone resume <task_id>` | `rate_limited` で待機中のタスクを手動再開 |
-| `overtone models` | モデル一覧とライブ認証検証結果を表示 |
-| `overtone uninstall` | マニフェストに基づき Overtone 管理項目のみを安全に除去 |
+| `overtone install` | Install config, MCP server, Always-on Rule, Skill, and CLI links |
+| `overtone enable` / `disable` | Toggle Antigravity integration while preserving config & history |
+| `overtone start` / `stop` | Start or stop the Dispatcher & Web UI server (`pty_daemon` sessions stay alive) |
+| `overtone status` | Show installation, daemon, Antigravity integration, auth, and task counts |
+| `overtone gui` | Start the server if needed and open Overtone in your browser |
+| `overtone agents` / `tasks` | List recent agents / tasks and token usage |
+| `overtone usage` | Usage summary, grouped breakdowns (`--group-by`), and CSV export (`--export csv`) |
+| `overtone logs [task_id]` | Inspect task telemetry events, raw logs (`--raw`), or daemon logs |
+| `overtone wait <task_id...>` | Block via SSE until delegated tasks reach a terminal state |
+| `overtone resume <task_id>` | Manually resume a `rate_limited` task |
+| `overtone models` | Show model catalog and live subscription auth checks |
+| `overtone uninstall` | Safely remove Overtone-managed items using the install manifest |
 
 ---
 
-## セキュリティ上の注意
+## Security Notice
 
-Overtone は **ローカル専用（`127.0.0.1`）または信頼済みプライベートネットワーク（Tailscale Serve 等）** での利用を前提としており、Web UI・API 自体にユーザー認証機構を持ちません。
+Overtone is designed for **localhost (`127.0.0.1`) or trusted private networks (e.g., Tailscale Serve)** and does not include built-in multi-user authentication.
 
-- Web PTY ターミナルおよびプロジェクト／`$HOME` 配下のファイル閲覧機能を提供するため、**`0.0.0.0` バインドや Tailscale Funnel などで不特定多数のインターネットへ直接公開しないでください**。
-- Codex 書き込みタスクのサンドボックスは既定で `danger-full-access` です。より厳格な隔離が必要な場合は `~/.config/overtone/config.yaml` の `codex_cli.sandbox` を `workspace-write` に変更してください。
+- Because it exposes interactive Web PTY terminals and local file browsing (`cwd` / `$HOME`), **do not expose Overtone directly to the public internet** (e.g., `0.0.0.0` binding or Tailscale Funnel).
+- Codex write tasks default to `codex_cli.sandbox: danger-full-access` (while `read_only=true` always runs in `read-only`). Change `codex_cli.sandbox` to `workspace-write` in `~/.config/overtone/config.yaml` if you prefer stricter sandboxing.
 
 ---
 
-## テスト
+## Development & Tests
 
 ```sh
 ~/.local/share/overtone/venv/bin/pytest -v
@@ -154,6 +226,6 @@ Overtone は **ローカル専用（`127.0.0.1`）または信頼済みプライ
 
 ---
 
-## ライセンス
+## License
 
 [MIT License](LICENSE) © 2026 Unmute Systems
