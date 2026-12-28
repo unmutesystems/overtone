@@ -3,6 +3,7 @@
  * so raw tags show up as text and only the URL schemes below become links or images.
  */
 import { destination, pathLinks } from "./pathLinks";
+import { CopyButton } from "./shared";
 import type { ReactNode } from "react";
 
 const SAFE_LINK = /^(https?:\/\/|mailto:|#|\/(?![/\\]))/i;
@@ -106,7 +107,7 @@ export interface MarkdownTaskItem {
   defaultChecked: boolean;
 }
 
-const FENCE = /^\s*(```+|~~~+)/;
+const FENCE = /^\s*(```+|~~~+)\s*([^\s`]*)/;
 const HEADING = /^(#{1,6})\s+(.*)$/;
 const HR = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const QUOTE = /^\s*>\s?/;
@@ -197,13 +198,21 @@ function blocks(lines: string[], ctx: RenderCtx, depth = 0): ReactNode[] {
       i += 1;
     } else if ((m = FENCE.exec(line))) {
       const fence = m[1];
+      const lang = m[2] || "";
       const body: string[] = [];
       for (i += 1; i < lines.length && !lines[i].trim().startsWith(fence); i += 1) body.push(lines[i]);
       i += 1;
+      const code = body.join("\n");
       out.push(
-        <pre key={key}>
-          <code>{body.join("\n")}</code>
-        </pre>
+        <div className="md-code" key={key}>
+          <div className="md-code-head">
+            <span className="md-code-lang mono">{lang}</span>
+            <CopyButton text={code} />
+          </div>
+          <pre>
+            <code>{code}</code>
+          </pre>
+        </div>
       );
     } else if ((m = HEADING.exec(line))) {
       const Tag = `h${m[1].length}` as "h1";
