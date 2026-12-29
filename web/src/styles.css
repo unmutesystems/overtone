@@ -817,6 +817,19 @@ details > .response-form { margin-top: 8px; }
 .term-stage[hidden] { display: none; }
 .shell-panel[hidden] { display: none; }
 .shell-status { min-width: 0; overflow-wrap: anywhere; }
+.shell-send {
+  flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--s2);
+}
+.shell-send select, .shell-send input {
+  height: 27px; padding: 0 7px; border: 1px solid var(--line2); border-radius: 4px;
+  background: var(--s1); color: var(--ink); font-size: 12px;
+}
+.shell-send input { min-width: 100px; flex: 1 1 140px; }
+.shell-send span {
+  padding: 2px 7px; border-radius: 10px; font-size: 12px; white-space: nowrap;
+  color: var(--accent); background: var(--selected-bg); margin-right: auto;
+}
 .term-stage > .empty { padding: 20px; }
 
 /* ---------- dialog / toast ---------- */
