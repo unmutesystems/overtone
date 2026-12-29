@@ -32,10 +32,21 @@ from overtone.telemetry import merge_quota_snapshots
 
 
 def _orchestrator_node_id(task: dict[str, Any]) -> str:
-    """Graph node ID of a task's orchestrator. Legacy shared 'neon' rows are split by project."""
+    """Graph node ID of a task's orchestrator. `task` needs `spec` or `spec_json`.
+
+    Legacy shared 'neon' rows are split by project, and legacy '{project}@{branch}#{session}' rows
+    are merged into '{project}#{session}'.
+    """
     agent_id = task.get("parent_agent_id") or "neon"
     if agent_id == "neon" and task.get("project_name"):
         return f"orch:neon:{task['project_name']}"
+    spec = task["spec"] if "spec" in task else json.loads(task["spec_json"])
+    branch = spec.get("orchestrator_branch")
+    session = spec.get("orchestrator_session_id")
+    # Match the exact generated suffix instead of splitting: branch names may contain '#' or '@',
+    # and caller-supplied IDs have no orchestrator_branch.
+    if branch and session and agent_id.endswith(suffix := f"@{branch}#{session}"):
+        return f"orch:{agent_id.removesuffix(suffix)}#{session}"
     return f"orch:{agent_id}"
 
 
@@ -403,14 +414,16 @@ class DispatcherStore:
         while current and current not in seen:
             seen.add(current)
             row = self._conn.execute(
-                "SELECT parent_agent_id, project_name, parent_task_id FROM tasks WHERE task_id = ?", (current,)
+                "SELECT parent_agent_id, project_name, parent_task_id, spec_json FROM tasks WHERE task_id = ?",
+                (current,),
             ).fetchone()
             if row is None:
                 return
+            # The second ID is the row archived before legacy per-branch IDs were merged.
             self._conn.execute(
                 "UPDATE orchestrators SET archived_at = NULL, updated_at = ? "
-                "WHERE orchestrator_id = ? AND archived_at IS NOT NULL",
-                (utc_now_iso(), _orchestrator_node_id(dict(row))),
+                "WHERE orchestrator_id IN (?, ?) AND archived_at IS NOT NULL",
+                (utc_now_iso(), _orchestrator_node_id(dict(row)), f"orch:{row['parent_agent_id']}"),
             )
             current = row["parent_task_id"]
 
@@ -422,7 +435,7 @@ class DispatcherStore:
     def _require_orchestrator_id(self, orchestrator_id: str) -> str:
         """Accept a graph node ID ('orch:...') or an orchestrator agent ID that owns at least one task."""
         node_id = orchestrator_id if orchestrator_id.startswith("orch:") else f"orch:{orchestrator_id}"
-        rows = self._conn.execute("SELECT DISTINCT parent_agent_id, project_name FROM tasks").fetchall()
+        rows = self._conn.execute("SELECT parent_agent_id, project_name, spec_json FROM tasks")
         if not any(_orchestrator_node_id(dict(r)) == node_id for r in rows):
             raise ValueError(f"Orchestrator '{orchestrator_id}' not found.")
         return node_id
@@ -1026,7 +1039,14 @@ class DispatcherStore:
             members = groups[key]
             root = roots[key]
             agent_id = root.get("parent_agent_id") or "neon"
-            branch = root["spec"].get("orchestrator_branch")
+            # Newest first. A follow-up filed under another orchestrator does not lend it a branch.
+            branches = list(
+                dict.fromkeys(
+                    branch
+                    for t in sorted(members, key=lambda t: t["created_at"], reverse=True)
+                    if (branch := t["spec"].get("orchestrator_branch")) and _orchestrator_node_id(t) == key
+                )
+            )
             projects = {t["project_name"] for t in members}
             statuses = [t["status"] for t in members]
             archived_at = archived.get(key)
@@ -1035,12 +1055,13 @@ class DispatcherStore:
                 {
                     "id": key,
                     "kind": "orchestrator",
-                    "label": agent_id,
+                    "label": agent_id if agent_id == "neon" else key.removeprefix("orch:"),
                     "status": _aggregate_status(statuses),
                     # The model behind a caller-supplied custom ID is unknown.
-                    "model": "gemini-4-neon" if branch or agent_id == "neon" else "",
+                    "model": "gemini-4-neon" if root["spec"].get("orchestrator_branch") or agent_id == "neon" else "",
                     "project": projects.pop() if len(projects) == 1 else "",
-                    "branch_name": branch,
+                    "branch_name": branches[0] if branches else None,
+                    "branches": branches,
                     "session_id": root["spec"].get("orchestrator_session_id"),
                     "agent_count": len(members),
                     "running_count": sum(s in ("running", "preparing") for s in statuses),

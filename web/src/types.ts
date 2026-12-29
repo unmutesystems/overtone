@@ -231,8 +231,10 @@ export interface OrchestrationNode {
   status: string;
   model: string;
   project: string;
-  /** Agent: its work branch. Orchestrator: the branch in its ID. */
+  /** Agent: its work branch. Orchestrator: the latest branch it delegated from. */
   branch_name?: string | null;
+  /** Orchestrator only: every branch it delegated from, latest first. */
+  branches?: string[];
   /** Orchestrator only. */
   session_id?: string | null;
   agent_count?: number;

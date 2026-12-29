@@ -391,9 +391,8 @@ class AgentDispatcher:
         elif agent_id in ("", "neon"):
             orch_branch = await resolve_current_branch(repo_root, base_ref)
             orch_session = (orchestrator_session_id or "").strip() or None
-            agent_id = f"{resolved_project}@{orch_branch}"
-            if orch_session:
-                agent_id += f"#{orch_session}"
+            # One orchestrator per project and session; the branch is only metadata when a session is known.
+            agent_id = f"{resolved_project}#{orch_session}" if orch_session else f"{resolved_project}@{orch_branch}"
 
         spec = TaskSpec(
             task_id=tid,

@@ -432,6 +432,7 @@ button.node:hover { background: var(--s3); }
 .node-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .node-branch { display: flex; font-size: 11px; color: var(--ink2); white-space: nowrap; }
 .node-branch-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.node-branch-more { flex: none; margin: 0 4px; padding: 0 4px; border-radius: 3px; background: var(--s2); color: var(--ink3); }
 .node-running, .node-preparing { border-color: var(--run); background: light-dark(#ecfaf2, #151d14); }
 .node-rate_limited, .node-usage_limit_stopped, .node-stalled { border-color: var(--limit); background: light-dark(#fff8e3, #1d1810); }
 .node-waiting_dependencies { border-color: light-dark(#7066ae, #56609c); border-style: dashed; }

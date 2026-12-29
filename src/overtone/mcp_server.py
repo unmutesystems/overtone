@@ -212,7 +212,7 @@ def create_mcp_server(
         """Register a structured task specification and start asynchronous execution.
 
         Leave parent_agent_id at its default to get a per-session orchestrator ID
-        ('{project}@{branch}#{session}'). Pass orchestrator_session_id (e.g. the first 8 characters
+        ('{project}#{session}', shared across branches). Pass orchestrator_session_id (e.g. the first 8 characters
         of your Conversation ID) to keep conversations distinct and to resume under the same ID.
 
         allow_mcp=True lets the subagent use the user's external MCP servers (e.g. Notion), including their

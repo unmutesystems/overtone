@@ -334,6 +334,7 @@ function OrchestratorCard({
 } & HTMLAttributes<HTMLDivElement>) {
   const archived = node.lifecycle === "archived";
   const session = node.session_id ? `#${node.session_id}` : "";
+  const branches = node.branches ?? [];
   return (
     <div {...props} title={[node.label, node.model].filter(Boolean).join("\n")}>
       <span className="node-top">
@@ -343,6 +344,11 @@ function OrchestratorCard({
       <span className="node-title">{node.project || node.label}</span>
       <span className="node-branch mono">
         <span className="node-branch-name">{node.branch_name || "—"}</span>
+        {branches.length > 1 && (
+          <span className="node-branch-more" title={branches.join("\n")}>
+            +{branches.length - 1}
+          </span>
+        )}
         <span>{session}</span>
       </span>
       <span className="node-foot mono"><BrandLogo name={node.model} />{node.model || "—"}</span>
