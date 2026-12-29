@@ -392,6 +392,10 @@ table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .storage-legend .active { background: var(--s3); }
 .storage-legend i { width: 10px; height: 10px; border-radius: 3px; }
 .storage-legend strong:last-child { text-align: right; }
+.cleanup-details { margin-top: 6px; }
+.cleanup-details summary { cursor: pointer; color: var(--ink2); }
+.cleanup-details-list { max-height: 240px; overflow-y: auto; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--ink2); }
+.cleanup-details-list p { margin: 2px 0; }
 
 
 /* ---------- orchestration ---------- */

@@ -10,7 +10,12 @@ const TARGETS = [
   { id: "artifacts", label: "Reviewed artifacts" },
   { id: "worktrees", label: "Completed worktrees" },
 ] as const;
-const AGES = { all: "All ages", "7": "At least 7 days old", "30": "At least 30 days old" };
+const AGES = {
+  all: "All ages",
+  "1": "At least 1 day old",
+  "7": "At least 7 days old",
+  "30": "At least 30 days old",
+};
 
 function StorageBreakdown({ summary }: { summary: StorageSummary }) {
   const { items, total_bytes: total } = summary;
@@ -79,7 +84,7 @@ export function StoragePanel() {
   const [revision, setRevision] = useState(0);
   const [loadError, setLoadError, retry] = useLoadError();
   const [targets, setTargets] = useState<CleanupTarget[]>([]);
-  const [age, setAge] = useState<keyof typeof AGES>("30");
+  const [age, setAge] = useState<keyof typeof AGES>("all");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<CleanupResult | null>(null);
   const toast = useToast();
@@ -132,14 +137,17 @@ export function StoragePanel() {
       </Panel>
       <Panel title="Cleanup" note="Preview which items will be deleted and how much space you can free.">
         <div className="stack">
-          <div className="filters" onChange={() => setResult(null)}>
+          <div className="filters">
             {TARGETS.map(({ id, label }) => (
               <label className="check" key={id}>
                 <input
                   type="checkbox"
                   disabled={busy}
                   checked={targets.includes(id)}
-                  onChange={(e) => setTargets(e.target.checked ? [...targets, id] : targets.filter((t) => t !== id))}
+                  onChange={(e) => {
+                    setResult(null);
+                    setTargets(e.target.checked ? [...targets, id] : targets.filter((t) => t !== id));
+                  }}
                 />
                 {label}
               </label>
@@ -147,23 +155,40 @@ export function StoragePanel() {
             <Select<keyof typeof AGES>
               label="Age"
               value={age}
-              defaultValue="30"
+              defaultValue="all"
               disabled={busy}
-              onChange={setAge}
-              options={(["all", "7", "30"] as const).map((value) => ({ value, label: AGES[value] }))}
+              onChange={(next) => {
+                setAge(next);
+                setResult(null);
+              }}
+              options={(["all", "1", "7", "30"] as const).map((value) => ({ value, label: AGES[value] }))}
             />
           </div>
           <div className="filters">
             <button type="button" className="btn" disabled={disabled} onClick={() => cleanup(true)}>Preview</button>
             <button type="button" className="btn btn-danger" disabled={disabled} onClick={() => cleanup(false)}>Run Cleanup</button>
-            {busy && <span role="status">Processing…</span>}
+            {busy ? (
+              <span role="status">Processing…</span>
+            ) : !targets.length ? (
+              <span className="note">Select at least one target above.</span>
+            ) : null}
           </div>
           {result && (
             <div className="notice" role="status">
               <strong>{result.dry_run ? "Space to free:" : "Space freed:"} {formatBytes(result.freed_bytes)}</strong>
               <p>Uploads {result.removed.uploads} · Artifacts {result.removed.artifacts} · Worktrees {result.removed.worktrees} · Branches {result.removed.branches}</p>
+              {result.dry_run &&
+                result.removed.uploads + result.removed.artifacts + result.removed.worktrees + result.removed.branches === 0 &&
+                age !== "all" && (
+                  <p className="note">No items match "{AGES[age]}". Switch Age to "All ages" to include newer items.</p>
+                )}
               {result.details.length > 0 && (
-                <details><summary>Details</summary>{result.details.map((line, i) => <p key={i}>{line}</p>)}</details>
+                <details className="cleanup-details" open={result.dry_run}>
+                  <summary>Details ({result.details.length})</summary>
+                  <div className="cleanup-details-list mono">
+                    {result.details.map((line, i) => <p key={i}>{line}</p>)}
+                  </div>
+                </details>
               )}
             </div>
           )}
