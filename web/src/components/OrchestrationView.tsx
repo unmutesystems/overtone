@@ -1,10 +1,10 @@
-import { useLoadError, useStatusToast, useToast } from "./toast";
+import { useLoadError, useStatusToast } from "./toast";
 import { MultiSelect } from "./MultiSelect";
 import { Select } from "./Select";
 import { BrandLogo } from "./BrandLogo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type HTMLAttributes, type PointerEvent } from "react";
 import { api, formatTime } from "../api";
-import type { AgentSummary, OrchestrationEdge, OrchestrationGraph, OrchestrationNode } from "../types";
+import type { AgentSummary, OrchestrationEdge, OrchestrationGraph, OrchestrationNode, OrchestrationScope as Scope } from "../types";
 import { Empty, errorText, Icon, StatusBadge, useNow, useWidth } from "./shared";
 import { isActive, isFailed, isLimited, isRunning, stalledFor } from "./status";
 
@@ -35,9 +35,8 @@ const ORCH_GAP = 56;
 const PAD = 20;
 const COL = CARD_W + COL_GAP;
 const ROW = CARD_H + ROW_GAP;
-const RECENT_MS = 24 * 60 * 60_000;
-
-type Scope = "live_recent" | "active" | "all";
+const PAGE_SIZE = 12;
+const SEARCH_DEBOUNCE_MS = 200;
 
 const SCOPE_STORAGE_KEY = "overtone.orchestration.scope";
 const PROJECTS_STORAGE_KEY = "overtone.orchestration.projects";
@@ -73,7 +72,7 @@ function loadStoredProjects(): string[] {
   }
 }
 
-const LIFECYCLE_ORDER = { live: 0, ended: 1, archived: 2 };
+const LIFECYCLE_ORDER = { live: 0, ended: 1 };
 
 interface Placed {
   node: OrchestrationNode;
@@ -171,31 +170,7 @@ function ownerLookup(graph: OrchestrationGraph): (id: string) => string | undefi
   };
 }
 
-function inScope(orch: OrchestrationNode, scope: Scope, now: number): boolean {
-  if (scope === "all") return true;
-  if (orch.lifecycle === "archived") return false;
-  if (orch.lifecycle === "live") return true;
-  return scope === "live_recent" && now - Date.parse(orch.last_activity_at ?? "") < RECENT_MS;
-}
-
-/** Drops out-of-scope orchestrators together with their agents. */
-function scopeGraph(graph: OrchestrationGraph, scope: Scope, now: number): OrchestrationGraph {
-  const shown = new Set(
-    graph.nodes.filter((n) => n.kind === "orchestrator" && inScope(n, scope, now)).map((n) => n.id)
-  );
-  const ownerOf = ownerLookup(graph);
-  const visible = new Set(
-    graph.nodes
-      .filter((n) => (n.kind === "orchestrator" ? shown.has(n.id) : shown.has(ownerOf(n.id) ?? "")))
-      .map((n) => n.id)
-  );
-  return {
-    nodes: graph.nodes.filter((n) => visible.has(n.id)),
-    edges: graph.edges.filter((e) => visible.has(e.source) && visible.has(e.target)),
-  };
-}
-
-/** Live lanes first, then ended, then archived; most recent activity first within each. */
+/** Live lanes first, then ended; most recent activity first within each. */
 function byLifecycle(a: OrchestrationNode, b: OrchestrationNode): number {
   return (
     LIFECYCLE_ORDER[a.lifecycle ?? "ended"] - LIFECYCLE_ORDER[b.lifecycle ?? "ended"] ||
@@ -324,21 +299,16 @@ function NodeCard({
 
 function OrchestratorCard({
   node,
-  busy,
-  onArchive,
   ...props
 }: {
   node: OrchestrationNode;
-  busy: boolean;
-  onArchive: (archived: boolean) => void;
 } & HTMLAttributes<HTMLDivElement>) {
-  const archived = node.lifecycle === "archived";
   const session = node.session_id ? `#${node.session_id}` : "";
   const branches = node.branches ?? [];
   return (
     <div {...props} title={[node.label, node.model].filter(Boolean).join("\n")}>
       <span className="node-top">
-        <span className="note">{archived ? "Archived" : "Orchestrator"}</span>
+        <span className="note">Orchestrator</span>
         <StatusBadge status={node.status} />
       </span>
       <span className="node-title">{node.project || node.label}</span>
@@ -352,40 +322,11 @@ function OrchestratorCard({
         <span>{session}</span>
       </span>
       <span className="node-foot mono"><BrandLogo name={node.model} />{node.model || "—"}</span>
-      <span className="node-actions">
-        <span className="node-foot mono">
-          running {node.running_count ?? 0} / {node.agent_count ?? 0}
-        </span>
-        <button type="button" className="btn btn-xs" disabled={busy} onClick={() => onArchive(!archived)}>
-          {archived ? "Unarchive" : "Archive"}
-        </button>
+      <span className="node-foot mono">
+        running {node.running_count ?? 0} / {node.agent_count ?? 0}
       </span>
     </div>
   );
-}
-
-/** Keeps linked groups that contain at least one node matching `keep`. */
-function filterGraph(graph: OrchestrationGraph, keep: (n: OrchestrationNode) => boolean): OrchestrationGraph {
-  const linked = new Map<string, string[]>();
-  for (const e of graph.edges) {
-    if (e.relation === "delegated") continue;
-    linked.set(e.source, [...(linked.get(e.source) ?? []), e.target]);
-    linked.set(e.target, [...(linked.get(e.target) ?? []), e.source]);
-  }
-  const visible = new Set(graph.nodes.filter((n) => n.kind === "agent" && keep(n)).map((n) => n.id));
-  const queue = [...visible];
-  while (queue.length) {
-    for (const id of linked.get(queue.pop()!) ?? []) {
-      if (!visible.has(id)) {
-        visible.add(id);
-        queue.push(id);
-      }
-    }
-  }
-  return {
-    nodes: graph.nodes.filter((n) => n.kind === "orchestrator" || visible.has(n.id)),
-    edges: graph.edges.filter((e) => visible.has(e.target)),
-  };
 }
 
 export function OrchestrationView({
@@ -399,11 +340,26 @@ export function OrchestrationView({
   selected: string | null;
   onOpen: (id: string) => void;
 }) {
-  const [raw, setRaw] = useState<OrchestrationGraph | null>(null);
+  // `limit` is the page size the graph was fetched with.
+  const [loaded, setLoaded] = useState<{ graph: OrchestrationGraph; limit: number } | null>(null);
   const [error, setError, retry] = useLoadError();
   useStatusToast(error && `Could not load the graph: ${error}`);
   const [selectedProjects, setSelectedProjects] = useState(loadStoredProjects);
   const [scope, setScope] = useState<Scope>(loadStoredScope);
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [pageLimit, setPageLimit] = useState(PAGE_SIZE);
+
+  // A new filter starts over from the first page; live refreshes keep the loaded count.
+  useEffect(() => {
+    const next = search.trim();
+    if (next === query) return;
+    const timer = window.setTimeout(() => {
+      setQuery(next);
+      setPageLimit(PAGE_SIZE);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [search, query]);
 
   useEffect(() => {
     try {
@@ -421,8 +377,6 @@ export function OrchestrationView({
       // Ignore storage access errors.
     }
   }, [selectedProjects]);
-  const [busy, setBusy] = useState<string | null>(null);
-  const toast = useToast();
   const [reload, setReload] = useState(0);
   const [hover, setHover] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -432,10 +386,11 @@ export function OrchestrationView({
 
   useEffect(() => {
     let stale = false;
-    api.getOrchestration(500).then(
+    api.getOrchestration({ scope, projects: selectedProjects, q: query, orchestratorLimit: pageLimit }).then(
       (g) => {
         if (stale) return;
-        setRaw({ ...g, edges: g.edges.filter((e) => e.relation === "delegated" || e.relation === "follow_up") });
+        const edges = g.edges.filter((e) => e.relation === "delegated" || e.relation === "follow_up");
+        setLoaded({ graph: { ...g, edges }, limit: pageLimit });
         setError("");
       },
       (e: unknown) => !stale && setError(errorText(e))
@@ -443,42 +398,17 @@ export function OrchestrationView({
     return () => {
       stale = true;
     };
-  }, [revision, reload, retry]);
+  }, [revision, reload, retry, scope, selectedProjects, query, pageLimit]);
 
   const agentById = useMemo(() => new Map(agents.map((a) => [a.task_id, a])), [agents]);
-  // The 24h fade-out only needs minute precision; a finer clock would redo the layout on every tick.
-  const minute = Math.floor(now / 60_000) * 60_000;
-  const matchesProject = useMemo(() => {
-    const selected = new Set(selectedProjects);
-    return (node: OrchestrationNode) => !selected.size || selected.has(node.project);
-  }, [selectedProjects]);
-  const graph = useMemo(
-    () =>
-      raw &&
-      filterGraph(
-        scopeGraph(raw, scope, minute),
-        (n) => matchesProject(n) && (scope !== "active" || isActive(n.status))
-      ),
-    [raw, matchesProject, scope, minute]
-  );
-  // Orchestrators in selected projects that the scope hides.
-  const hidden = useMemo(() => {
-    if (!raw) return { total: 0, archived: 0 };
-    const ownerOf = ownerLookup(raw);
-    const inProject = new Set(
-      raw.nodes.filter((n) => n.kind === "agent" && matchesProject(n)).map((n) => ownerOf(n.id))
-    );
-    const out = raw.nodes.filter(
-      (n) => n.kind === "orchestrator" && inProject.has(n.id) && !inScope(n, scope, minute)
-    );
-    return { total: out.length, archived: out.filter((n) => n.lifecycle === "archived").length };
-  }, [raw, matchesProject, scope, minute]);
+  const graph = loaded?.graph ?? null;
+  const loadingMore = loaded !== null && loaded.limit < pageLimit && !error;
+  const loadMore = () => {
+    // Counting from the loaded page makes a click after a failed request retry it.
+    setPageLimit((loaded?.limit ?? 0) + PAGE_SIZE);
+    setReload((r) => r + 1);
+  };
   const layout = useMemo(() => (graph && viewWidth ? computeLayout(graph, viewWidth) : null), [graph, viewWidth]);
-  const projects = useMemo(
-    () => [...new Set(raw?.nodes.filter((n) => n.kind === "agent").map((n) => n.project) ?? [])].filter(Boolean).sort(),
-    [raw]
-  );
-
   // Hovering a node lights up everything upstream and downstream of it.
   const related = useMemo(() => {
     if (!graph || !hover) return null;
@@ -500,20 +430,6 @@ export function OrchestrationView({
     const down = walk("source", "target");
     return { up, down, all: new Set([...up, ...down]) };
   }, [graph, hover]);
-
-  const setArchived = async (id: string, archived: boolean) => {
-    setBusy(id);
-    try {
-      await api.setOrchestratorArchived(id, archived);
-      toast("info", archived ? "Orchestrator archived." : "Orchestrator unarchived.");
-      setHover(null); // The card may leave the view without a pointerleave.
-      setReload((r) => r + 1);
-    } catch (e) {
-      toast("error", `Could not update archive status: ${errorText(e)}`);
-    } finally {
-      setBusy(null);
-    }
-  };
 
   const fit = () => {
     const el = canvas.current;
@@ -551,22 +467,36 @@ export function OrchestrationView({
   return (
     <div className="view view-graph">
       <div className="filters">
+        <input
+          type="search"
+          placeholder="Search orchestrators and tasks"
+          aria-label="Search orchestrators and tasks"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => e.key === "Escape" && !e.nativeEvent.isComposing && setSearch("")}
+        />
         <MultiSelect
           label="Project"
           placeholder="All projects"
           searchPlaceholder="Filter projects…"
           value={selectedProjects}
-          onChange={setSelectedProjects}
-          options={projects}
+          onChange={(projects) => {
+            setSelectedProjects(projects);
+            setPageLimit(PAGE_SIZE);
+          }}
+          options={graph?.available_projects ?? []}
         />
         <Select<Scope>
           label="Scope"
           value={scope}
-          onChange={setScope}
+          onChange={(next) => {
+            setScope(next);
+            setPageLimit(PAGE_SIZE);
+          }}
           options={[
             { value: "active", label: "Active and related tasks" },
             { value: "live_recent", label: "Live + last 24 hours" },
-            { value: "all", label: "All, including ended and archived" },
+            { value: "all", label: "All" },
           ]}
         />
         <div className="legend edges">
@@ -584,11 +514,6 @@ export function OrchestrationView({
           </span>
         </div>
         <span className="filters-end zoom">
-          {hidden.total > 0 && (
-            <span className="note">
-              Hidden orchestrators: {hidden.total} ({hidden.archived} archived)
-            </span>
-          )}
           <span className="note">{agentCount} agents</span>
           <button type="button" className="btn btn-xs" aria-label="Zoom out" onClick={() => step(-0.1)}>
             −
@@ -615,7 +540,7 @@ export function OrchestrationView({
         {!graph && !error && <Empty>Loading…</Empty>}
         {graph && agentCount === 0 && (
           <Empty>
-            {raw && raw.nodes.length > 0 ? "No matching agents." : "No delegated tasks yet."}
+            {query || selectedProjects.length || scope !== "all" ? "No matching agents." : "No delegated tasks yet."}
           </Empty>
         )}
         {graph && layout && agentCount > 0 && (
@@ -660,8 +585,6 @@ export function OrchestrationView({
                     <OrchestratorCard
                       key={node.id}
                       node={node}
-                      busy={busy === node.id}
-                      onArchive={(archived) => void setArchived(node.id, archived)}
                       className={`node node-orch node-orch-${node.lifecycle}${lit}`}
                       style={style}
                       {...hooks}
@@ -690,6 +613,18 @@ export function OrchestrationView({
           </div>
         )}
       </div>
+      {graph && (graph.has_more || graph.total_orchestrators > PAGE_SIZE) && (
+        <div className="graph-more">
+          <span className="note">
+            Showing {graph.shown_orchestrators} of {graph.total_orchestrators} orchestrators
+          </span>
+          {graph.has_more && (
+            <button type="button" className="btn btn-sm" disabled={loadingMore} onClick={loadMore}>
+              {loadingMore ? "Loading…" : "Load more"}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

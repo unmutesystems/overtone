@@ -520,16 +520,6 @@ class AgentDispatcher:
         )
         return follow_up
 
-    def archive_orchestrator(self, orchestrator_id: str) -> dict[str, Any]:
-        res = self.store.archive_orchestrator(orchestrator_id)
-        self._publish({"kind": "orchestrator_updated", **res})
-        return res
-
-    def unarchive_orchestrator(self, orchestrator_id: str) -> dict[str, Any]:
-        res = self.store.unarchive_orchestrator(orchestrator_id)
-        self._publish({"kind": "orchestrator_updated", **res})
-        return res
-
     # ---------- interactive artifacts ----------
 
     def _with_artifact_urls(self, artifact: dict[str, Any]) -> dict[str, Any]:
@@ -746,7 +736,6 @@ class AgentDispatcher:
             rate_limit_reset_at=None,
             finished_at=None,
         )
-        self.store.reactivate_orchestrators(task_id)
         self.store.add_event(task_id, "status_change", "Resumed from rate_limited back to queued.")
         self._publish({"kind": "task_updated", "task_id": task_id, "status": TaskStatus.QUEUED.value})
         self._wakeup.set()
@@ -786,7 +775,6 @@ class AgentDispatcher:
             finished_at=None,
             retry_count=0,
         )
-        self.store.reactivate_orchestrators(task_id)
         self.store.add_event(task_id, "status_change", f"Task re-queued manually (force={force}).")
         self._publish({"kind": "task_updated", "task_id": task_id, "status": TaskStatus.QUEUED.value})
         self._wakeup.set()

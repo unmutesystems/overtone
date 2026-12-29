@@ -339,28 +339,20 @@ def create_http_app(
         return JSONResponse(await disp.get_cost_analytics())
 
     async def api_orchestration(request: Request) -> JSONResponse:
-        limit = int(request.query_params.get("limit", "100"))
-        return JSONResponse(disp.store.get_orchestration_graph(limit=limit))
-
-    async def _set_archived(request: Request, action: Callable[[str], dict[str, Any]]) -> JSONResponse:
-        # The ID travels in the body because it contains '/' and '#'.
+        qp = request.query_params
         try:
-            body = await request.json()
-            orchestrator_id = body.get("orchestrator_id") if isinstance(body, dict) else None
-            if not isinstance(orchestrator_id, str) or not orchestrator_id.strip():
-                raise TypeError("INVALID_REQUEST: 'orchestrator_id' must be a non-empty string.")
-        except (ValueError, TypeError) as exc:
-            return _error_response(exc, 400)
-        try:
-            return JSONResponse(action(orchestrator_id.strip()))
+            orchestrator_limit = qp.get("orchestrator_limit")
+            graph = disp.store.get_orchestration_graph(
+                limit=int(qp.get("limit", "100")),
+                scope=qp.get("scope") or "all",
+                projects=qp.getlist("project"),
+                q=qp.get("q"),
+                orchestrator_limit=None if orchestrator_limit is None else int(orchestrator_limit),
+                orchestrator_offset=int(qp.get("orchestrator_offset", "0")),
+            )
         except ValueError as exc:
-            return _error_response(exc, 404)
-
-    async def api_archive_orchestrator(request: Request) -> JSONResponse:
-        return await _set_archived(request, disp.archive_orchestrator)
-
-    async def api_unarchive_orchestrator(request: Request) -> JSONResponse:
-        return await _set_archived(request, disp.unarchive_orchestrator)
+            return _error_response(exc, 400)
+        return JSONResponse(graph)
 
     async def api_list_artifacts(request: Request) -> JSONResponse:
         qp = request.query_params
@@ -590,8 +582,6 @@ def create_http_app(
         Route("/api/analytics/usage/export", api_analytics_export),
         Route("/api/analytics/cost", api_analytics_cost),
         Route("/api/orchestration", api_orchestration),
-        Route("/api/orchestrators/archive", api_archive_orchestrator, methods=["POST"]),
-        Route("/api/orchestrators/unarchive", api_unarchive_orchestrator, methods=["POST"]),
         Route("/api/artifacts", api_list_artifacts),
         Route("/api/artifacts", api_publish_artifact, methods=["POST"]),
         Route("/api/artifacts/{artifact_id}", api_get_artifact),

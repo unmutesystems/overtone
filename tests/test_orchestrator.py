@@ -1,7 +1,9 @@
-"""Orchestrator identity (per-session IDs, graph nodes) and lifecycle (archive, restore, auto-reactivation)."""
+"""Orchestrator identity (per-session IDs, graph nodes), lifecycle, and graph filtering/pagination."""
 
 from __future__ import annotations
 
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,7 @@ import pytest
 from overtone.dispatcher import AgentDispatcher
 from overtone.git_worktree import resolve_current_branch
 from overtone.mcp_server import _new_session_id, create_mcp_server
-from overtone.models import TaskSpec, TaskStatus, UsageInfo
+from overtone.models import TaskStatus
 from overtone.storage import DispatcherStore
 from tests.conftest import asgi_client, git, make_spec, mcp_result
 
@@ -148,84 +150,11 @@ async def test_graph_separates_sessions(dispatcher: AgentDispatcher, sample_git_
             purpose="p", repo_path=str(sample_git_repo), model="claude-sonnet-5-6", orchestrator_session_id=session
         )
     nodes = _orchestrators(dispatcher.store).values()
+    # Latest activity first.
     assert [(n["project"], n["branch_name"], n["session_id"], n["status"]) for n in nodes] == [
-        ("repo-alpha", "main", "s1", "queued"),
         ("repo-alpha", "main", "s2", "queued"),
+        ("repo-alpha", "main", "s1", "queued"),
     ]
-
-
-async def test_archive_api_and_auto_reactivation(dispatcher: AgentDispatcher, sample_git_repo: Path) -> None:
-    store = dispatcher.store
-    branch = "feature/x#1"
-    git(sample_git_repo, "branch", branch)
-
-    async def submit(task_id: str) -> None:
-        await dispatcher.submit_task(
-            task_id=task_id,
-            purpose="p",
-            repo_path=str(sample_git_repo),
-            model="claude-sonnet-5-6",
-            base_ref=branch,
-            use_worktree=False,
-            orchestrator_session_id="s1",
-        )
-
-    await submit("t1")
-    node_id = "orch:repo-alpha#s1"
-
-    def node() -> dict[str, Any]:
-        return _orchestrators(store)[node_id]
-
-    assert (node()["lifecycle"], node()["archived_at"]) == ("live", None)
-    assert node()["last_activity_at"] == store.get_task("t1")["updated_at"]
-    await dispatcher.cancel_task("t1")
-    assert node()["lifecycle"] == "ended"
-    store.upsert_usage_ledger(TaskSpec.from_dict(store.get_task("t1")["spec"]), UsageInfo(input_tokens=5), "cancelled")
-
-    events = dispatcher.subscribe()
-    async with asgi_client(dispatcher) as client:
-
-        async def post(action: str, body: Any) -> int:
-            return (await client.post(f"/api/orchestrators/{action}", json=body)).status_code
-
-        async def archive() -> None:
-            assert await post("archive", {"orchestrator_id": node_id}) == 200
-            assert node()["lifecycle"] == "archived" and node()["archived_at"]
-
-        await archive()
-        assert events.get_nowait()["kind"] == "orchestrator_updated"
-        # Archiving keeps tasks and usage.
-        assert store.get_task("t1") is not None
-        assert [r["task_id"] for r in store.export_usage_ledger_rows()] == ["t1"]
-
-        assert await post("unarchive", {"orchestrator_id": node_id}) == 200
-        assert node()["lifecycle"] == "ended"
-        for body in ({}, {"orchestrator_id": 3}, []):
-            assert await post("archive", body) == 400
-        assert await post("archive", {"orchestrator_id": "orch:nope"}) == 404
-
-        # A resumed session submitting a task, a follow-up, or a retry reactivates the orchestrator.
-        await archive()
-        await submit("t2")
-        assert node()["lifecycle"] == "live"
-        await archive()
-        await dispatcher.send_instruction(task_id="t1", instruction="more")
-        assert node()["archived_at"] is None
-        await archive()
-        await dispatcher.retry_task("t1")
-        assert node()["archived_at"] is None
-
-
-def test_archive_legacy_neon_is_per_project(dispatcher: AgentDispatcher) -> None:
-    store = dispatcher.store
-    _store_task(store, "g1", "SampleProject")
-    _store_task(store, "o1", "overtone")
-    dispatcher.archive_orchestrator("orch:neon:overtone")
-    nodes = _orchestrators(store)
-    assert nodes["orch:neon:overtone"]["lifecycle"] == "archived"
-    assert nodes["orch:neon:SampleProject"]["lifecycle"] == "ended"
-    _store_task(store, "o2", "overtone", TaskStatus.QUEUED, parent_task_id="o1")
-    assert _orchestrators(store)["orch:neon:overtone"]["lifecycle"] == "live"
 
 
 async def test_session_stays_one_orchestrator_across_branches(
@@ -301,28 +230,149 @@ def test_legacy_per_branch_rows_merge(dispatcher: AgentDispatcher) -> None:
     assert {sources[t] for t in ("l1", "l2", "l3", "l4", "n1")} == {"orch:overtone#s1"}
 
 
-def test_legacy_rows_archive_and_reactivate(dispatcher: AgentDispatcher) -> None:
-    store = dispatcher.store
-    node_id = "orch:overtone#s1"
-    _store_legacy(store, "l1", "main", 1)
-    _store_legacy(store, "l2", "feature/x#1", 2)
-
-    def node() -> dict[str, Any]:
-        return _orchestrators(store)[node_id]
-
-    assert dispatcher.archive_orchestrator("overtone#s1")["orchestrator_id"] == node_id
-    assert node()["lifecycle"] == "archived"
-    assert store.unarchive_orchestrator(node_id)["archived_at"] is None
-    assert node()["lifecycle"] == "ended"
-
-    # An archive row left under a per-branch ID is cleared along with the merged one.
+def _set_times(store: DispatcherStore, task_id: str, updated_at: datetime) -> None:
     with store._lock:
-        store._conn.execute(
-            "INSERT INTO orchestrators VALUES ('orch:overtone@main#s1', '2026-01-01', '2026-01-01')"
-        )
+        store._conn.execute("UPDATE tasks SET updated_at = ? WHERE task_id = ?", (updated_at.isoformat(), task_id))
         store._conn.commit()
-    dispatcher.archive_orchestrator(node_id)
-    store.reactivate_orchestrators("l1")
-    assert node()["archived_at"] is None
+
+
+def _ids(graph: dict[str, Any], kind: str = "agent") -> list[str]:
+    return [n["id"] for n in graph["nodes"] if n["kind"] == kind]
+
+
+@pytest.fixture
+def history(tmp_path: Path) -> DispatcherStore:
+    """Three orchestrators: 'live' (old activity), 'recent' (ended 1h ago), 'old' (ended 3 days ago)."""
+    store = DispatcherStore(tmp_path / "history.sqlite3")
+    now = datetime.now(timezone.utc)
+    _store_task(store, "old1", "Gamma", parent_agent_id="old", title="Fix Parser")
+    _store_task(store, "r1", "beta", parent_agent_id="recent", purpose="Investigate FLAKY test")
+    _store_task(store, "l1", "alpha", parent_agent_id="live")
+    _store_task(store, "l2", "alpha", TaskStatus.RUNNING, parent_agent_id="live", parent_task_id="l1")
+    _store_task(store, "l3", "alpha", parent_agent_id="live", model="claude-opus-5-6")
+    for task_id, age in (("old1", 72), ("r1", 1), ("l1", 100), ("l2", 100), ("l3", 100)):
+        _set_times(store, task_id, now - timedelta(hours=age))
+    return store
+
+
+def test_graph_scope_filtering(history: DispatcherStore) -> None:
+    graph = history.get_orchestration_graph(scope="all")
+    assert _ids(graph, "orchestrator") == ["orch:live", "orch:recent", "orch:old"]
+    assert [n["lifecycle"] for n in graph["nodes"][:3]] == ["live", "ended", "ended"]
+    assert all("archived_at" not in n for n in graph["nodes"])
+
+    graph = history.get_orchestration_graph(scope="live_recent")
+    assert _ids(graph, "orchestrator") == ["orch:live", "orch:recent"]
+
+    # Active tasks bring their follow_up chain, but not unrelated finished siblings.
+    graph = history.get_orchestration_graph(scope="active")
+    assert _ids(graph, "orchestrator") == ["orch:live"]
+    assert sorted(_ids(graph)) == ["l1", "l2"]
+    assert {(e["source"], e["target"], e["relation"]) for e in graph["edges"]} == {
+        ("orch:live", "l1", "delegated"),
+        ("l1", "l2", "follow_up"),
+    }
+    # Orchestrator stats still cover all of its tasks.
+    assert graph["nodes"][0]["agent_count"] == 3
+
+    with pytest.raises(ValueError, match="scope"):
+        history.get_orchestration_graph(scope="archived")
+
+
+def test_graph_project_filter_and_available_projects(history: DispatcherStore) -> None:
+    graph = history.get_orchestration_graph(projects=["beta", "Gamma"])
+    assert _ids(graph, "orchestrator") == ["orch:recent", "orch:old"]
+    assert graph["total_orchestrators"] == 2
+    assert graph["available_projects"] == ["Gamma", "alpha", "beta"]
+    # Every project stays listed even when filters or pagination hide it.
+    graph = history.get_orchestration_graph(scope="active", orchestrator_limit=1)
+    assert graph["available_projects"] == ["Gamma", "alpha", "beta"]
+    assert history.get_orchestration_graph(projects=["nope"])["nodes"] == []
+
+
+@pytest.mark.parametrize(
+    ("query", "tasks"),
+    [
+        ("parser", ["old1"]),  # title
+        ("flaky", ["r1"]),  # purpose
+        ("OPUS", ["l3"]),  # model
+        ("R1", ["r1"]),  # task_id
+        ("gamma", ["old1"]),  # project
+        ("recent", ["r1"]),  # orchestrator label
+        ("l2", ["l1", "l2"]),  # a match keeps its follow_up chain
+        ("%", []),
+    ],
+)
+def test_graph_search(history: DispatcherStore, query: str, tasks: list[str]) -> None:
+    graph = history.get_orchestration_graph(q=query)
+    assert sorted(_ids(graph)) == tasks
+    assert graph["total_orchestrators"] == graph["shown_orchestrators"] == (1 if tasks else 0)
+
+
+def test_graph_search_matches_session_and_branch(dispatcher: AgentDispatcher) -> None:
+    store = dispatcher.store
+    _store_legacy(store, "s1a", "feature/Login", 1)
+    _store_legacy(store, "s1b", "main", 2)
+    _store_task(store, "other", "overtone")
+    for query in ("feature/login", "#s1"):
+        assert sorted(_ids(store.get_orchestration_graph(q=query))) == ["s1a", "s1b"]
+
+
+def test_graph_orchestrator_pagination(history: DispatcherStore) -> None:
+    def page(**kwargs: Any) -> tuple[list[str], int, int, bool]:
+        g = history.get_orchestration_graph(**kwargs)
+        return _ids(g, "orchestrator"), g["total_orchestrators"], g["shown_orchestrators"], g["has_more"]
+
+    assert page(orchestrator_limit=2) == (["orch:live", "orch:recent"], 3, 2, True)
+    assert page(orchestrator_limit=2, orchestrator_offset=2) == (["orch:old"], 3, 1, False)
+    assert page(orchestrator_limit=2, orchestrator_offset=9) == ([], 3, 0, False)
+    assert page(orchestrator_limit=3) == (["orch:live", "orch:recent", "orch:old"], 3, 3, False)
+    # A page holds the whole tree, and the legacy task limit is ignored.
+    graph = history.get_orchestration_graph(limit=1, orchestrator_limit=1)
+    assert sorted(_ids(graph)) == ["l1", "l2", "l3"]
+    # Without orchestrator_limit, the legacy limit still means the newest N tasks.
+    assert len(_ids(history.get_orchestration_graph(limit=2))) == 2
+    for bad in ({"orchestrator_limit": 0}, {"orchestrator_offset": -1}):
+        with pytest.raises(ValueError, match="INVALID_REQUEST"):
+            history.get_orchestration_graph(**bad)
+
+
+async def test_orchestration_api_query_params(dispatcher: AgentDispatcher) -> None:
+    store = dispatcher.store
+    _store_task(store, "a1", "alpha", parent_agent_id="a")
+    _store_task(store, "b1", "beta", parent_agent_id="b")
+    _store_task(store, "c1", "gamma", TaskStatus.RUNNING, parent_agent_id="c")
+    async with asgi_client(dispatcher) as client:
+
+        async def get(query: str) -> dict[str, Any]:
+            r = await client.get(f"/api/orchestration{query}")
+            assert r.status_code == 200
+            return r.json()
+
+        assert (await get(""))["total_orchestrators"] == 3
+        assert sorted(_ids(await get("?project=alpha&project=beta"))) == ["a1", "b1"]
+        assert _ids(await get("?scope=active")) == ["c1"]
+        assert _ids(await get("?q=BETA")) == ["b1"]
+        paged = await get("?orchestrator_limit=1&orchestrator_offset=1")
+        assert (paged["shown_orchestrators"], paged["total_orchestrators"], paged["has_more"]) == (1, 3, True)
+        assert len(_ids(await get("?limit=2"))) == 2
+        for query in ("scope=x", "orchestrator_limit=0", "orchestrator_limit=x", "orchestrator_offset=-1", "limit=x"):
+            assert (await client.get(f"/api/orchestration?{query}")).status_code == 400, query
+
+        for action in ("archive", "unarchive"):
+            r = await client.post(f"/api/orchestrators/{action}", json={"orchestrator_id": "orch:a"})
+            assert r.status_code in (404, 405)
+
+
+def test_leftover_orchestrators_table_is_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE orchestrators (orchestrator_id TEXT PRIMARY KEY, archived_at TEXT, updated_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO orchestrators VALUES ('orch:a', '2026-01-01', '2026-01-01')")
+    store = DispatcherStore(path)
+    _store_task(store, "a1", "alpha", parent_agent_id="a")
+    assert _orchestrators(store)["orch:a"]["lifecycle"] == "ended"
     rows = store._conn.execute("SELECT archived_at FROM orchestrators").fetchall()
-    assert [r["archived_at"] for r in rows] == [None, None]
+    assert [r["archived_at"] for r in rows] == ["2026-01-01"]
