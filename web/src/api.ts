@@ -10,6 +10,7 @@ import type {
   StorageSummary,
   CostAnalyticsResponse,
   OrchestrationGraph,
+  OrchestrationQuery,
   OverviewResponse,
   TerminalFile,
   TerminalPreset,
@@ -94,16 +95,15 @@ export const api = {
   resumeAgent: (taskId: string) =>
     fetchJson<ControlResponse>(`/api/agents/${encodeURIComponent(taskId)}/resume`, { method: "POST" }),
   getCostAnalytics: () => fetchJson<CostAnalyticsResponse>("/api/analytics/cost"),
-  getOrchestration: (limit = 100) => fetchJson<OrchestrationGraph>(`/api/orchestration?limit=${limit}`),
-  setOrchestratorArchived: (orchestratorId: string, archived: boolean) =>
-    fetchJson<{ orchestrator_id: string; archived_at: string | null }>(
-      `/api/orchestrators/${archived ? "archive" : "unarchive"}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orchestrator_id: orchestratorId }),
-      }
-    ),
+  getOrchestration: (query: OrchestrationQuery) => {
+    const params = new URLSearchParams({
+      scope: query.scope,
+      orchestrator_limit: String(query.orchestratorLimit),
+    });
+    for (const project of query.projects) params.append("project", project);
+    if (query.q) params.set("q", query.q);
+    return fetchJson<OrchestrationGraph>(`/api/orchestration?${params}`);
+  },
   getStorageSummary: () => fetchJson<StorageSummary>("/api/storage/summary"),
   cleanupStorage: (body: CleanupRequest) =>
     fetchJson<CleanupResult>("/api/storage/cleanup", {

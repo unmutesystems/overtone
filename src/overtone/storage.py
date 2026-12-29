@@ -66,6 +66,13 @@ def _aggregate_status(statuses: list[str]) -> str:
     return "cancelled"
 
 
+def _contains(needle: str, *values: str | None) -> bool:
+    """Case-insensitive substring match; `needle` is already casefolded."""
+    return any(needle in value.casefold() for value in values if value)
+
+
+ORCHESTRATION_SCOPES = ("active", "live_recent", "all")
+
 ARTIFACT_FORMATS = ("markdown", "html", "svg")
 ARTIFACT_DECISIONS = ("ok", "ng", "comment", "submitted")
 MAX_ARTIFACT_CONTENT_CHARS = 1_000_000
@@ -246,13 +253,6 @@ class DispatcherStore:
                 CREATE INDEX IF NOT EXISTS idx_ledger_project ON usage_ledger(project_name);
                 CREATE INDEX IF NOT EXISTS idx_ledger_recorded ON usage_ledger(recorded_at);
 
-                -- Orchestrator lifecycle, keyed by graph node ID ('orch:...'). Tasks are never deleted.
-                CREATE TABLE IF NOT EXISTS orchestrators (
-                    orchestrator_id TEXT PRIMARY KEY,
-                    archived_at TEXT,
-                    updated_at TEXT NOT NULL
-                );
-
                 -- Agent-authored explanations / verification forms and the user's feedback on them
                 CREATE TABLE IF NOT EXISTS artifacts (
                     artifact_id TEXT PRIMARY KEY,
@@ -395,7 +395,6 @@ class DispatcherStore:
                     now,
                 ),
             )
-            self._reactivate_orchestrators(spec.task_id)
             self._conn.commit()
         self.record_event(
             TelemetryEvent(
@@ -406,68 +405,6 @@ class DispatcherStore:
                 message=f"Task created with status={status.value}, model={spec.model}",
             )
         )
-
-    def _reactivate_orchestrators(self, task_id: str) -> None:
-        """Clear archived_at for the task's orchestrator and its ancestors'. Caller holds the lock and commits."""
-        current: str | None = task_id
-        seen: set[str] = set()
-        while current and current not in seen:
-            seen.add(current)
-            row = self._conn.execute(
-                "SELECT parent_agent_id, project_name, parent_task_id, spec_json FROM tasks WHERE task_id = ?",
-                (current,),
-            ).fetchone()
-            if row is None:
-                return
-            # The second ID is the row archived before legacy per-branch IDs were merged.
-            self._conn.execute(
-                "UPDATE orchestrators SET archived_at = NULL, updated_at = ? "
-                "WHERE orchestrator_id IN (?, ?) AND archived_at IS NOT NULL",
-                (utc_now_iso(), _orchestrator_node_id(dict(row)), f"orch:{row['parent_agent_id']}"),
-            )
-            current = row["parent_task_id"]
-
-    def reactivate_orchestrators(self, task_id: str) -> None:
-        with self._lock:
-            self._reactivate_orchestrators(task_id)
-            self._conn.commit()
-
-    def _require_orchestrator_id(self, orchestrator_id: str) -> str:
-        """Accept a graph node ID ('orch:...') or an orchestrator agent ID that owns at least one task."""
-        node_id = orchestrator_id if orchestrator_id.startswith("orch:") else f"orch:{orchestrator_id}"
-        rows = self._conn.execute("SELECT parent_agent_id, project_name, spec_json FROM tasks")
-        if not any(_orchestrator_node_id(dict(r)) == node_id for r in rows):
-            raise ValueError(f"Orchestrator '{orchestrator_id}' not found.")
-        return node_id
-
-    def archive_orchestrator(self, orchestrator_id: str) -> dict[str, Any]:
-        with self._lock:
-            node_id = self._require_orchestrator_id(orchestrator_id)
-            now = utc_now_iso()
-            self._conn.execute(
-                """
-                INSERT INTO orchestrators (orchestrator_id, archived_at, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(orchestrator_id) DO UPDATE SET
-                    archived_at = COALESCE(archived_at, excluded.archived_at),
-                    updated_at = excluded.updated_at
-                """,
-                (node_id, now, now),
-            )
-            self._conn.commit()
-            row = self._conn.execute(
-                "SELECT archived_at FROM orchestrators WHERE orchestrator_id = ?", (node_id,)
-            ).fetchone()
-            return {"orchestrator_id": node_id, "archived_at": row["archived_at"]}
-
-    def unarchive_orchestrator(self, orchestrator_id: str) -> dict[str, Any]:
-        with self._lock:
-            node_id = self._require_orchestrator_id(orchestrator_id)
-            self._conn.execute(
-                "UPDATE orchestrators SET archived_at = NULL, updated_at = ? WHERE orchestrator_id = ?",
-                (utc_now_iso(), node_id),
-            )
-            self._conn.commit()
-            return {"orchestrator_id": node_id, "archived_at": None}
 
     def record_event(self, event: TelemetryEvent) -> int:
         details_json = redact_secrets(json.dumps(event.details, ensure_ascii=False)) if event.details else None
@@ -1006,16 +943,66 @@ class DispatcherStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_orchestration_graph(self, limit: int = 100) -> dict[str, Any]:
-        """Build parent-child tree for Orchestration View."""
-        tasks = self.list_tasks(limit=limit)
-        nodes: list[dict[str, Any]] = []
-        edges: list[dict[str, str]] = []
+    def get_orchestration_graph(
+        self,
+        limit: int = 100,
+        *,
+        scope: str = "all",
+        projects: list[str] | None = None,
+        q: str | None = None,
+        orchestrator_limit: int | None = None,
+        orchestrator_offset: int = 0,
+    ) -> dict[str, Any]:
+        """Build the parent-child tree for Orchestration View.
+
+        Filters select tasks and their follow_up chains; pagination slices whole orchestrators
+        (live first, then latest activity). `limit` (newest N tasks) is the legacy window and only
+        applies when `orchestrator_limit` is omitted.
+        """
+        if scope not in ORCHESTRATION_SCOPES:
+            raise ValueError(f"INVALID_REQUEST: scope must be one of {', '.join(ORCHESTRATION_SCOPES)}.")
+        if orchestrator_limit is not None and orchestrator_limit < 1:
+            raise ValueError("INVALID_REQUEST: orchestrator_limit must be a positive integer.")
+        if orchestrator_offset < 0:
+            raise ValueError("INVALID_REQUEST: orchestrator_offset must not be negative.")
+        needle = (q or "").strip().casefold()
+        wanted = {p for p in projects or () if p}
+        # Every task is grouped on each request, so read only the spec fields that are needed.
+        purpose = "json_extract(t.spec_json, '$.purpose')" if needle else "NULL"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT t.task_id, t.parent_task_id, t.parent_agent_id, t.project_name, t.title, t.status,
+                       t.model_requested, t.model_used, t.branch_name, t.latest_activity, t.error_code,
+                       t.rate_limit_reset_at, t.created_at, t.updated_at,
+                       json_extract(t.spec_json, '$.orchestrator_branch') AS orchestrator_branch,
+                       json_extract(t.spec_json, '$.orchestrator_session_id') AS orchestrator_session_id,
+                       {purpose} AS purpose,
+                       COALESCE(u.total_tokens, 0) AS total_tokens
+                FROM tasks t
+                LEFT JOIN usage_ledger u ON t.task_id = u.task_id
+                ORDER BY t.created_at DESC
+                LIMIT ?
+                """,
+                (limit if orchestrator_limit is None else -1,),
+            ).fetchall()
+            available_projects = [
+                r["project_name"]
+                for r in self._conn.execute(
+                    "SELECT DISTINCT project_name FROM tasks WHERE project_name != '' ORDER BY project_name"
+                ).fetchall()
+            ]
+
+        tasks = [dict(r) for r in rows]
+        for t in tasks:
+            t["spec"] = {key: t[key] for key in ("orchestrator_branch", "orchestrator_session_id")}
         by_id = {t["task_id"]: t for t in tasks}
 
         # A follow-up belongs to the orchestrator of the oldest ancestor in view.
         groups: dict[str, list[dict[str, Any]]] = {}
         roots: dict[str, dict[str, Any]] = {}
+        owner: dict[str, str] = {}
+        linked: dict[str, list[str]] = {}
         for t in tasks:
             root = t
             seen = {t["task_id"]}
@@ -1024,16 +1011,15 @@ class DispatcherStore:
                 root = by_id[up]
             key = _orchestrator_node_id(root)
             roots[key] = root
+            owner[t["task_id"]] = key
             groups.setdefault(key, []).append(t)
+            if (parent := t["parent_task_id"]) in by_id:
+                linked.setdefault(parent, []).append(t["task_id"])
+                linked.setdefault(t["task_id"], []).append(parent)
 
-        with self._lock:
-            archived = {
-                r["orchestrator_id"]: r["archived_at"]
-                for r in self._conn.execute(
-                    "SELECT orchestrator_id, archived_at FROM orchestrators WHERE archived_at IS NOT NULL"
-                ).fetchall()
-            }
         active = {s.value for s in ACTIVE_STATUSES}
+        recent_since = datetime.now(timezone.utc) - timedelta(hours=24)
+        matched: list[tuple[dict[str, Any], set[str]]] = []
 
         for key in sorted(groups):
             members = groups[key]
@@ -1044,35 +1030,77 @@ class DispatcherStore:
                 dict.fromkeys(
                     branch
                     for t in sorted(members, key=lambda t: t["created_at"], reverse=True)
-                    if (branch := t["spec"].get("orchestrator_branch")) and _orchestrator_node_id(t) == key
+                    if (branch := t["spec"]["orchestrator_branch"]) and _orchestrator_node_id(t) == key
                 )
             )
-            projects = {t["project_name"] for t in members}
+            member_projects = {t["project_name"] for t in members}
             statuses = [t["status"] for t in members]
-            archived_at = archived.get(key)
-            lifecycle = "archived" if archived_at else "live" if active.intersection(statuses) else "ended"
-            nodes.append(
-                {
-                    "id": key,
-                    "kind": "orchestrator",
-                    "label": agent_id if agent_id == "neon" else key.removeprefix("orch:"),
-                    "status": _aggregate_status(statuses),
-                    # The model behind a caller-supplied custom ID is unknown.
-                    "model": "gemini-4-neon" if root["spec"].get("orchestrator_branch") or agent_id == "neon" else "",
-                    "project": projects.pop() if len(projects) == 1 else "",
-                    "branch_name": branches[0] if branches else None,
-                    "branches": branches,
-                    "session_id": root["spec"].get("orchestrator_session_id"),
-                    "agent_count": len(members),
-                    "running_count": sum(s in ("running", "preparing") for s in statuses),
-                    "archived_at": archived_at,
-                    "last_activity_at": max(t["updated_at"] for t in members),
-                    "lifecycle": lifecycle,
-                }
-            )
+            node = {
+                "id": key,
+                "kind": "orchestrator",
+                "label": agent_id if agent_id == "neon" else key.removeprefix("orch:"),
+                "status": _aggregate_status(statuses),
+                # The model behind a caller-supplied custom ID is unknown.
+                "model": "gemini-4-neon" if root["spec"]["orchestrator_branch"] or agent_id == "neon" else "",
+                "project": member_projects.pop() if len(member_projects) == 1 else "",
+                "branch_name": branches[0] if branches else None,
+                "branches": branches,
+                "session_id": root["spec"]["orchestrator_session_id"],
+                "agent_count": len(members),
+                "running_count": sum(s in ("running", "preparing") for s in statuses),
+                "last_activity_at": max(t["updated_at"] for t in members),
+                "lifecycle": "live" if active.intersection(statuses) else "ended",
+            }
+            if (
+                scope == "live_recent"
+                and node["lifecycle"] != "live"
+                and datetime.fromisoformat(node["last_activity_at"]) < recent_since
+            ):
+                continue
 
+            orchestrator_matches = not needle or _contains(
+                needle, node["label"], node["project"], node["session_id"], *branches
+            )
+            visible = {
+                t["task_id"]
+                for t in members
+                if (not wanted or t["project_name"] in wanted)
+                and (scope != "active" or t["status"] in active)
+                and (
+                    orchestrator_matches
+                    or _contains(
+                        needle,
+                        t["project_name"],
+                        t["title"],
+                        t["purpose"],
+                        t["model_requested"],
+                        t["model_used"],
+                        t["task_id"],
+                    )
+                )
+            }
+            # Keep whole follow_up chains; a chain never spans two orchestrators.
+            queue = list(visible)
+            while queue:
+                for other in linked.get(queue.pop(), ()):
+                    if other not in visible:
+                        visible.add(other)
+                        queue.append(other)
+            if visible:
+                matched.append((node, visible))
+
+        matched.sort(key=lambda m: m[0]["last_activity_at"], reverse=True)
+        matched.sort(key=lambda m: m[0]["lifecycle"] != "live")
+        end = None if orchestrator_limit is None else orchestrator_offset + orchestrator_limit
+        page = matched[orchestrator_offset:end]
+
+        nodes: list[dict[str, Any]] = [node for node, _ in page]
+        edges: list[dict[str, str]] = []
+        shown = set().union(*(visible for _, visible in page))
         for t in tasks:
             tid = t["task_id"]
+            if tid not in shown:
+                continue
             nodes.append(
                 {
                     "id": tid,
@@ -1083,19 +1111,26 @@ class DispatcherStore:
                     "model": t["model_used"] or t["model_requested"],
                     "project": t["project_name"],
                     "branch_name": t["branch_name"],
-                    "total_tokens": t.get("ledger_total_tokens", 0),
-                    "latest_activity": t.get("latest_activity"),
-                    "error_code": t.get("error_code"),
-                    "rate_limit_reset_at": t.get("rate_limit_reset_at"),
+                    "total_tokens": t["total_tokens"],
+                    "latest_activity": t["latest_activity"],
+                    "error_code": t["error_code"],
+                    "rate_limit_reset_at": t["rate_limit_reset_at"],
                 }
             )
-            parent_tid = t.get("parent_task_id")
-            if parent_tid and parent_tid in by_id:
+            parent_tid = t["parent_task_id"]
+            if parent_tid in by_id:
                 edges.append({"source": parent_tid, "target": tid, "relation": "follow_up"})
             else:
-                edges.append({"source": _orchestrator_node_id(t), "target": tid, "relation": "delegated"})
+                edges.append({"source": owner[tid], "target": tid, "relation": "delegated"})
 
-        return {"nodes": nodes, "edges": edges}
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "total_orchestrators": len(matched),
+            "shown_orchestrators": len(page),
+            "has_more": orchestrator_offset + len(page) < len(matched),
+            "available_projects": available_projects,
+        }
 
     def count_active_tasks(self) -> int:
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)

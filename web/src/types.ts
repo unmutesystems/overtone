@@ -239,10 +239,8 @@ export interface OrchestrationNode {
   session_id?: string | null;
   agent_count?: number;
   running_count?: number;
-  /** Orchestrator only. */
-  archived_at?: string | null;
   last_activity_at?: string;
-  lifecycle?: "live" | "ended" | "archived";
+  lifecycle?: "live" | "ended";
   total_tokens?: number;
   latest_activity?: string | null;
   error_code?: string | null;
@@ -258,6 +256,20 @@ export interface OrchestrationEdge {
 export interface OrchestrationGraph {
   nodes: OrchestrationNode[];
   edges: OrchestrationEdge[];
+  total_orchestrators: number;
+  shown_orchestrators: number;
+  has_more: boolean;
+  /** Every project with a task, regardless of filters. */
+  available_projects: string[];
+}
+
+export type OrchestrationScope = "active" | "live_recent" | "all";
+
+export interface OrchestrationQuery {
+  scope: OrchestrationScope;
+  projects: string[];
+  q: string;
+  orchestratorLimit: number;
 }
 
 export type ArtifactDecision = "ok" | "ng" | "comment" | "submitted";

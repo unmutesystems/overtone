@@ -404,6 +404,7 @@ table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   flex: 1; min-height: 320px; overflow: auto; background: var(--s1); border: 1px solid var(--line); border-radius: 6px; cursor: grab;
 }
 .canvas:active { cursor: grabbing; }
+.graph-more { display: flex; justify-content: center; align-items: center; gap: 10px; }
 .canvas .empty { padding: 20px; }
 .graph { position: relative; transform-origin: 0 0; }
 .graph > svg { position: absolute; inset: 0; }
@@ -427,9 +428,6 @@ button.node:hover { background: var(--s3); }
 .node-orch { background: var(--s1); border-color: var(--accent); cursor: default; }
 .node-orch .node-title { font-size: 15px; font-weight: 650; }
 .node-orch-ended { border-color: var(--line2); }
-.node-orch-archived { border-color: var(--line); border-style: dashed; }
-.node-orch-archived .node-title { color: var(--ink2); }
-.node-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .node-branch { display: flex; font-size: 11px; color: var(--ink2); white-space: nowrap; }
 .node-branch-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .node-branch-more { flex: none; margin: 0 4px; padding: 0 4px; border-radius: 3px; background: var(--s2); color: var(--ink3); }
