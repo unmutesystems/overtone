@@ -39,6 +39,13 @@ from overtone.terminals import (
     upload_metadata,
 )
 from overtone.transcripts import DEFAULT_LIMIT, read_transcript, resolve_terminal_titles
+from overtone.updater import (
+    UpdateChecker,
+    UpdateError,
+    read_upgrade_state,
+    require_no_active_tasks,
+    start_background_upgrade,
+)
 
 WEB_DIST_DIR = PACKAGE_DIR / "web_dist"
 _UI_BUILD_CACHE: tuple[Path, int, int, str] | None = None
@@ -179,6 +186,7 @@ def create_http_app(
 ) -> tuple[Starlette, AgentDispatcher]:
     cfg = config or load_config()
     disp = dispatcher or AgentDispatcher(cfg)
+    updates = UpdateChecker(cfg)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -207,7 +215,41 @@ def create_http_app(
         check_auth = request.query_params.get("check_auth", "true").lower() != "false"
         data = await disp.get_overview(include_live_auth=check_auth)
         data["ui_build"] = _current_ui_build()
+        data["version"] = __version__
+        updates.refresh_in_background()
+        data["updates"] = updates.summary()
         return JSONResponse(data)
+
+    async def api_updates(request: Request) -> JSONResponse:
+        if request.query_params.get("refresh", "").lower() in ("1", "true", "yes"):
+            if not _is_trusted_request(request, cfg):
+                return _error_response(ValueError("FORBIDDEN_ORIGIN: untrusted Origin or Host."), 403)
+            if cfg.updates.enabled:
+                await asyncio.to_thread(updates.refresh, force=True)
+        else:
+            updates.refresh_in_background()
+        return JSONResponse(updates.details())
+
+    async def api_upgrade(request: Request) -> JSONResponse:
+        if not _is_trusted_request(request, cfg):
+            return _error_response(ValueError("FORBIDDEN_ORIGIN: untrusted Origin or Host."), 403)
+        try:
+            if not cfg.updates.enabled:
+                raise UpdateError("UPDATES_DISABLED: updates are turned off in the config (updates.enabled).")
+            if read_upgrade_state(cfg)["status"] == "running":
+                raise UpdateError("UPGRADE_IN_PROGRESS: another upgrade is already running.")
+            if not updates.summary()["update_available"]:
+                # The cached answer can be hours old.
+                await asyncio.to_thread(updates.refresh, force=True)
+                if not updates.summary()["update_available"]:
+                    raise UpdateError(
+                        updates.error() or f"ALREADY_UP_TO_DATE: Overtone v{__version__} is the latest version."
+                    )
+            require_no_active_tasks(cfg)
+            state = start_background_upgrade(cfg, updates.summary()["latest_version"])
+        except UpdateError as exc:
+            return _error_response(exc, 409 if exc.code in ("ACTIVE_TASKS_RUNNING", "UPGRADE_IN_PROGRESS") else 400)
+        return JSONResponse(state, status_code=202)
 
     async def api_agents(request: Request) -> JSONResponse:
         qp = request.query_params
@@ -568,6 +610,8 @@ def create_http_app(
         Route("/manifest.webmanifest", _public_static("manifest.webmanifest", "application/manifest+json")),
         Route("/api/health", api_health),
         Route("/api/overview", api_overview),
+        Route("/api/system/updates", api_updates),
+        Route("/api/system/upgrade", api_upgrade, methods=["POST"]),
         Route("/api/agents", api_agents),
         Route("/api/agents/{task_id}", api_agent_detail),
         Route("/api/agents/{task_id}/result", api_agent_result),
