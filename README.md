@@ -74,11 +74,13 @@ What `install.sh` sets up (without modifying your existing `AGENTS.md`):
 - User config: `~/.config/overtone/config.yaml`
 - CLI entrypoint: `~/.local/bin/overtone`
 - Antigravity integration: MCP server `overtone`, lean always-on rule (`~/.gemini/config/rules/overtone.md`), and on-demand workflow skill (`~/.gemini/config/skills/overtone/SKILL.md`)
+- Claude Code integration (when detected): artifacts-only MCP server `overtone` (`serve --profile artifacts`) in `~/.claude.json` and skill `~/.claude/skills/overtone/SKILL.md` (`CLAUDE.md` is not modified)
+- Codex CLI integration (when detected): the same MCP server in `~/.codex/config.toml` and skill `~/.codex/skills/overtone/SKILL.md`
 
 ### 2. Start the Cockpit
 
 ```sh
-overtone status   # verify Antigravity integration & Claude / Codex subscription auth
+overtone status   # verify Antigravity / Claude Code / Codex CLI integration & subscription auth
 overtone start    # start local Dispatcher & Web/PWA server at http://127.0.0.1:8798
 ```
 
@@ -194,10 +196,10 @@ Models use official versioned IDs directly (customizable in `~/.config/overtone/
 
 | Command | Description |
 |---|---|
-| `overtone install` | Install config, MCP server, Always-on Rule, Skill, and CLI links |
-| `overtone enable` / `disable` | Toggle Antigravity integration while preserving config & history |
+| `overtone install` | Install config, MCP servers, Always-on Rule, Skills, and CLI links |
+| `overtone enable` / `disable` | Toggle Antigravity, Claude Code, and Codex CLI integrations while preserving config & history |
 | `overtone start` / `stop` | Start or stop the Dispatcher & Web UI server (`pty_daemon` sessions stay alive) |
-| `overtone status` | Show installation, daemon, Antigravity integration, auth, and task counts |
+| `overtone status` | Show installation, daemon, agent integrations, auth, and task counts |
 | `overtone gui` | Start the server if needed and open Overtone in your browser |
 | `overtone agents` / `tasks` | List recent agents / tasks and token usage |
 | `overtone usage` | Usage summary, grouped breakdowns (`--group-by`), and CSV export (`--export csv`) |

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +27,12 @@ from overtone.config import (
 ASSETS_DIR = PACKAGE_DIR / "assets"
 RULE_TEMPLATE_PATH = ASSETS_DIR / "rules" / "overtone.md"
 SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone"
+# Claude Code and Codex CLI get the artifacts-only skill (installed as skills/overtone).
+ARTIFACTS_SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone-artifacts"
+ARTIFACTS_MCP_ARGS = ["serve", "--profile", "artifacts"]
+# Codex does not forward the parent environment to MCP servers; artifacts need this to link to a terminal.
+CODEX_FORWARDED_ENV_VARS = ["OVERTONE_TERMINAL_ID"]
+AGENT_LABELS = {"claude_code": "Claude Code", "codex_cli": "Codex CLI"}
 MANIFEST_SCHEMA_VERSION = 1
 
 
@@ -41,6 +50,9 @@ class OvertonePaths:
     config_dir: Path = DEFAULT_CONFIG_DIR
     bin_dir: Path = Path.home() / ".local" / "bin"
     gemini_config_dir: Path = Path.home() / ".gemini" / "config"
+    claude_config_file: Path = Path.home() / ".claude.json"
+    claude_dir: Path = Path.home() / ".claude"
+    codex_dir: Path = Path.home() / ".codex"
 
     @property
     def state_dir(self) -> Path:
@@ -81,6 +93,18 @@ class OvertonePaths:
     @property
     def skill_dir(self) -> Path:
         return self.gemini_config_dir / "skills" / "overtone"
+
+    @property
+    def claude_skill_dir(self) -> Path:
+        return self.claude_dir / "skills" / "overtone"
+
+    @property
+    def codex_config_file(self) -> Path:
+        return self.codex_dir / "config.toml"
+
+    @property
+    def codex_skill_dir(self) -> Path:
+        return self.codex_dir / "skills" / "overtone"
 
     @property
     def cli_link(self) -> Path:
@@ -151,10 +175,10 @@ def save_manifest(paths: OvertonePaths, manifest: dict[str, Any]) -> None:
     paths.manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _copy_skill_template(dest_dir: Path) -> None:
+def _copy_skill_template(dest_dir: Path, template_dir: Path = SKILL_TEMPLATE_DIR) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for item in SKILL_TEMPLATE_DIR.rglob("*"):
-        rel = item.relative_to(SKILL_TEMPLATE_DIR)
+    for item in template_dir.rglob("*"):
+        rel = item.relative_to(template_dir)
         target = dest_dir / rel
         if item.is_dir():
             target.mkdir(parents=True, exist_ok=True)
@@ -179,14 +203,411 @@ def _install_cli_symlink(paths: OvertonePaths, target_bin: Path) -> bool:
     return True
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace path atomically, keeping its permissions and writing through symlinks."""
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode("utf-8")
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if target.exists():
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+# --- Claude Code (~/.claude.json) ---
+
+
+def _claude_servers(data: dict[str, Any], path: Path) -> dict[str, Any]:
+    servers = data.get("mcpServers")
+    if servers is None:
+        return {}
+    if not isinstance(servers, dict):
+        raise ValueError(f"Expected 'mcpServers' object in {path}")
+    return servers
+
+
+def _write_claude_config(path: Path, data: dict[str, Any]) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogates in stored history must stay escaped
+        text = json.dumps(data, indent=2) + "\n"
+    _atomic_write_text(path, text)
+
+
+def _set_claude_entry(path: Path, entry: dict[str, Any] | None) -> bool:
+    """Set (or with None, remove) mcpServers.overtone, leaving every other key as it was."""
+    if entry is None and not path.exists():
+        return False
+    data = _read_mcp_config(path)
+    servers = _claude_servers(data, path)
+    if entry is None:
+        if APP_NAME not in servers:
+            return False
+        del servers[APP_NAME]
+    else:
+        servers[APP_NAME] = entry
+    data["mcpServers"] = servers
+    _write_claude_config(path, data)
+    return True
+
+
+def _build_claude_entry(paths: OvertonePaths, command: str) -> dict[str, Any]:
+    return {
+        "type": "stdio",
+        "command": command,
+        "args": list(ARTIFACTS_MCP_ARGS),
+        "env": {"OVERTONE_CONFIG": str(paths.config_file)},
+    }
+
+
+# --- Codex CLI (~/.codex/config.toml) ---
+# The stdlib cannot write TOML, so only the lines of the overtone tables are edited in place.
+
+_CODEX_TABLE = ("mcp_servers", APP_NAME)
+_TOML_TOKEN_RE = re.compile(
+    r'"""(?:\\.|[^\\])*?"""(?!")'
+    r"|\'\'\'.*?\'\'\'(?!\')"
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|'[^'\n]*'"
+    r"|#[^\n]*"
+    r"|[\[\]{}\n]",
+    re.DOTALL,
+)
+
+
+def _toml_statement_starts(lines: list[str]) -> list[int]:
+    """Indexes of lines that are not a continuation of a multi-line string, array, or inline table."""
+    text = "".join(lines)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    top_level = {0}
+    depth = 0
+    for match in _TOML_TOKEN_RE.finditer(text):
+        token = match.group()
+        if token in ("[", "{"):
+            depth += 1
+        elif token in ("]", "}"):
+            depth -= 1
+        elif token == "\n" and depth == 0:
+            top_level.add(match.end())
+    return [i for i in range(len(lines)) if offsets[i] in top_level]
+
+
+def _toml_header_path(line: str) -> tuple[str, ...]:
+    node: Any = tomllib.loads(line)
+    keys: list[str] = []
+    while isinstance(node, dict) and node:
+        key, node = next(iter(node.items()))
+        keys.append(key)
+        if isinstance(node, list):
+            node = node[0]
+    return tuple(keys)
+
+
+def _toml_tables(lines: list[str]) -> list[tuple[tuple[str, ...], int, int]]:
+    """(key path, header index, end index); trailing blanks/comments are left to the next table."""
+    headers = [i for i in _toml_statement_starts(lines) if lines[i].lstrip().startswith("[")]
+    tables = []
+    for start, limit in zip(headers, [*headers[1:], len(lines)]):
+        end = limit
+        while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+            end -= 1
+        tables.append((_toml_header_path(lines[start]), start, end))
+    return tables
+
+
+def _split_toml_lines(text: str) -> list[str]:
+    return [line for line in re.split(r"(?<=\n)", text) if line]
+
+
+def _toml_literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        # A JSON string is a valid TOML basic string, except that TOML also forbids a raw DEL.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_literal(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{_toml_literal(k)} = {_toml_literal(v)}" for k, v in value.items()) + " }"
+    raise ValueError(f"Unsupported value in [mcp_servers.{APP_NAME}]: {value!r}")
+
+
+def _toml_set_key(text: str, table: tuple[str, ...], key: str, value: Any) -> str:
+    """Set `key` in an existing `[table]`, or remove it when value is None."""
+    lines = _split_toml_lines(text)
+    eol = "\r\n" if "\r\n" in text else "\n"
+    found = next(((start, end) for path, start, end in _toml_tables(lines) if path == table), None)
+    if found is None:
+        raise ValueError(f"[{'.'.join(table)}] is not written as a table; edit it manually")
+    start, end = found
+    if not lines[end - 1].endswith("\n"):
+        lines[end - 1] += eol
+    starts = [i for i in _toml_statement_starts(lines) if start < i < end]
+    key_re = re.compile(rf"""\s*(["']?){re.escape(key)}\1\s*=""")
+    new_line = [] if value is None else [f"{key} = {_toml_literal(value)}{eol}"]
+    for i, following in zip(starts, [*starts[1:], end]):
+        if key_re.match(lines[i]):
+            # Comments and blank lines after the value are not part of it.
+            while following > i + 1 and (not lines[following - 1].strip() or lines[following - 1].lstrip().startswith("#")):
+                following -= 1
+            lines[i:following] = new_line
+            break
+    else:
+        lines[start + 1 : start + 1] = new_line
+    return "".join(lines)
+
+
+def _toml_append_table(text: str, after: tuple[str, ...] | None, header: str, body: dict[str, Any]) -> str:
+    lines = _split_toml_lines(text)
+    eol = "\r\n" if "\r\n" in text else "\n"
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += eol
+    block = [f"[{header}]{eol}", *(f"{k} = {_toml_literal(v)}{eol}" for k, v in body.items())]
+    index = next((end for path, _, end in _toml_tables(lines) if path == after), len(lines))
+    if index and lines[index - 1].strip():
+        block.insert(0, eol)
+    lines[index:index] = block
+    return "".join(lines)
+
+
+def _toml_remove_overtone(text: str) -> str:
+    lines = _split_toml_lines(text)
+    for path, start, end in reversed(_toml_tables(lines)):
+        if path[:2] != _CODEX_TABLE:
+            continue
+        # Drop the separator blank line too, so install followed by uninstall restores the file.
+        if start and not lines[start - 1].strip() and (end == len(lines) or not lines[end].strip()):
+            start -= 1
+        del lines[start:end]
+    return "".join(lines)
+
+
+def _read_codex_config(path: Path) -> tuple[str, dict[str, Any]]:
+    text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    return text, tomllib.loads(text)
+
+
+def _codex_entry(data: dict[str, Any]) -> dict[str, Any] | None:
+    servers = data.get("mcp_servers")
+    entry = servers.get(APP_NAME) if isinstance(servers, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _without_overtone(data: dict[str, Any]) -> dict[str, Any]:
+    rest = dict(data)
+    servers = rest.pop("mcp_servers", {})
+    if isinstance(servers, dict):
+        servers = {k: v for k, v in servers.items() if k != APP_NAME}
+    if servers:
+        rest["mcp_servers"] = servers
+    return rest
+
+
+def _write_codex_config(path: Path, old: dict[str, Any], text: str) -> None:
+    """Write only if the result is valid TOML and nothing outside the overtone entry changed."""
+    new = tomllib.loads(text)
+    # repr() so that NaN values compare equal to themselves.
+    if repr(_without_overtone(new)) != repr(_without_overtone(old)):
+        raise ValueError(f"Refusing to write {path}: the edit would change unrelated settings")
+    _atomic_write_text(path, text)
+
+
+def _register_codex_entry(paths: OvertonePaths, path: Path, command: str) -> None:
+    """Add or refresh [mcp_servers.overtone] as enabled, keeping any other keys the user added to it."""
+    text, data = _read_codex_config(path)
+    entry = _codex_entry(data) or {}
+    forwarded = list(entry.get("env_vars", []))
+    forwarded += [name for name in CODEX_FORWARDED_ENV_VARS if name not in forwarded]
+    values = {"command": command, "args": list(ARTIFACTS_MCP_ARGS), "env_vars": forwarded}
+    env = {"OVERTONE_CONFIG": str(paths.config_file)}
+    env_table = (*_CODEX_TABLE, "env")
+    table_paths = [p for p, _, _ in _toml_tables(_split_toml_lines(text))]
+
+    new_text = text
+    if _CODEX_TABLE not in table_paths:
+        new_text = _toml_append_table(new_text, None, f"mcp_servers.{APP_NAME}", values)
+    else:
+        for key, value in reversed(values.items()):
+            new_text = _toml_set_key(new_text, _CODEX_TABLE, key, value)
+        new_text = _toml_set_key(new_text, _CODEX_TABLE, "enabled", None)
+
+    if env_table in table_paths:
+        new_text = _toml_set_key(new_text, env_table, "OVERTONE_CONFIG", env["OVERTONE_CONFIG"])
+    elif "env" in entry:
+        new_text = _toml_set_key(new_text, _CODEX_TABLE, "env", {**entry["env"], **env})
+    else:
+        new_text = _toml_append_table(new_text, _CODEX_TABLE, f"mcp_servers.{APP_NAME}.env", env)
+    _write_codex_config(path, data, new_text)
+
+
+def _set_codex_enabled(path: Path, enabled: bool) -> bool:
+    text, data = _read_codex_config(path)
+    if _codex_entry(data) is None:
+        return False
+    _write_codex_config(path, data, _toml_set_key(text, _CODEX_TABLE, "enabled", None if enabled else False))
+    return True
+
+
+def _remove_codex_entry(path: Path) -> bool:
+    if not path.exists():
+        return False
+    text, data = _read_codex_config(path)
+    if _codex_entry(data) is None:
+        return False
+    new_text = _toml_remove_overtone(text)
+    if _codex_entry(tomllib.loads(new_text)) is not None:
+        raise ValueError(f"[mcp_servers.{APP_NAME}] is not written as a table; remove it manually")
+    _write_codex_config(path, data, new_text)
+    return True
+
+
+# --- Shared Claude Code / Codex CLI handling ---
+
+
+def _detect_agents(paths: OvertonePaths) -> dict[str, bool]:
+    return {
+        "claude_code": paths.claude_config_file.exists() or paths.claude_dir.is_dir() or bool(shutil.which("claude")),
+        "codex_cli": paths.codex_dir.is_dir() or bool(shutil.which("codex")),
+    }
+
+
+def _agent_targets(paths: OvertonePaths) -> dict[str, dict[str, str]]:
+    return {
+        "claude_code": {"config_file": str(paths.claude_config_file), "skill_dir": str(paths.claude_skill_dir)},
+        "codex_cli": {"config_file": str(paths.codex_config_file), "skill_dir": str(paths.codex_skill_dir)},
+    }
+
+
+def _install_agent(paths: OvertonePaths, agent: str, command: str, backup_dir: Path, backups: list[str]) -> None:
+    target = _agent_targets(paths)[agent]
+    config_file, skill_dir = Path(target["config_file"]), Path(target["skill_dir"])
+    for source, dest in ((config_file, backup_dir), (skill_dir / "SKILL.md", backup_dir / f"{agent}-skill")):
+        b = _backup_file(source, dest)
+        if b:
+            backups.append(b)
+    if agent == "claude_code":
+        _set_claude_entry(config_file, _build_claude_entry(paths, command))
+    else:
+        _register_codex_entry(paths, config_file, command)
+    _copy_skill_template(skill_dir, ARTIFACTS_SKILL_TEMPLATE_DIR)
+
+
+def _parked_skill_dir(paths: OvertonePaths, agent: str) -> Path:
+    return paths.disabled_dir / f"skill-{agent}"
+
+
+def _parked_claude_entry(paths: OvertonePaths) -> Path:
+    return paths.disabled_dir / "claude-mcp.json"
+
+
+def _disable_agent(paths: OvertonePaths, agent: str, target: dict[str, str], backup_dir: Path) -> None:
+    config_file, skill_dir = Path(target["config_file"]), Path(target["skill_dir"])
+    _backup_file(config_file, backup_dir)
+    if agent == "claude_code":
+        if config_file.exists():
+            entry = _claude_servers(_read_mcp_config(config_file), config_file).get(APP_NAME)
+            if entry is not None:
+                # Park the entry so enable restores the user's own additions to it.
+                _atomic_write_text(_parked_claude_entry(paths), json.dumps(entry, indent=2) + "\n")
+                _set_claude_entry(config_file, None)
+    elif config_file.exists():
+        _set_codex_enabled(config_file, False)
+    if skill_dir.exists():
+        parked = _parked_skill_dir(paths, agent)
+        if parked.exists():
+            shutil.rmtree(parked)
+        shutil.move(str(skill_dir), str(parked))
+
+
+def _enable_agent(
+    paths: OvertonePaths,
+    agent: str,
+    target: dict[str, str],
+    command: str,
+    explicit_command: str | None,
+    backup_dir: Path,
+) -> None:
+    config_file, skill_dir = Path(target["config_file"]), Path(target["skill_dir"])
+    _backup_file(config_file, backup_dir)
+    if agent == "claude_code":
+        parked_entry = _parked_claude_entry(paths)
+        entry = _claude_servers(_read_mcp_config(config_file), config_file).get(APP_NAME)
+        if entry is None:
+            if parked_entry.exists():
+                entry = json.loads(parked_entry.read_text(encoding="utf-8"))
+                if explicit_command:
+                    entry["command"] = explicit_command
+            else:
+                entry = _build_claude_entry(paths, command)
+            _set_claude_entry(config_file, entry)
+        parked_entry.unlink(missing_ok=True)
+    elif not _set_codex_enabled(config_file, True):
+        _register_codex_entry(paths, config_file, command)
+
+    parked = _parked_skill_dir(paths, agent)
+    if parked.exists():
+        if skill_dir.exists():
+            shutil.rmtree(skill_dir)
+        skill_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(parked), str(skill_dir))
+    elif not skill_dir.exists():
+        _copy_skill_template(skill_dir, ARTIFACTS_SKILL_TEMPLATE_DIR)
+
+
+def _agent_status(paths: OvertonePaths, agent: str, record: dict[str, str] | None, detected: bool) -> dict[str, Any]:
+    target = record or _agent_targets(paths)[agent]
+    config_file, skill_file = Path(target["config_file"]), Path(target["skill_dir"]) / "SKILL.md"
+    entry: dict[str, Any] | None = None
+    error: str | None = None
+    try:
+        if config_file.exists():
+            if agent == "claude_code":
+                entry = _claude_servers(_read_mcp_config(config_file), config_file).get(APP_NAME)
+            else:
+                entry = _codex_entry(_read_codex_config(config_file)[1])
+    except (OSError, ValueError) as exc:
+        error = str(exc)
+    if not isinstance(entry, dict):
+        entry = None
+    if agent == "claude_code":
+        disabled = entry is None and record is not None and _parked_claude_entry(paths).exists()
+    else:
+        disabled = entry is not None and entry.get("enabled") is False
+    return {
+        "detected": detected,
+        "managed": record is not None,
+        "mcp_config": str(config_file),
+        "mcp_registered": entry is not None,
+        "mcp_disabled": disabled,
+        "mcp_command": entry.get("command") if entry else None,
+        "skill_path": str(skill_file),
+        "skill_active": skill_file.exists(),
+        "error": error,
+    }
+
+
 def install_overtone(
     paths: OvertonePaths,
     *,
     mcp_command: str | None = None,
     reset_config: bool = False,
     link_cli: bool = True,
+    include_claude: bool | None = None,
+    include_codex: bool | None = None,
 ) -> dict[str, Any]:
-    """Install Overtone config, Always-on Rule, Skill, MCP entry, and record manifest."""
+    """Install Overtone config, Always-on Rule, Skill, MCP entry, and record manifest.
+
+    Claude Code and Codex CLI are integrated when detected (include_* = None), forced on
+    or off otherwise. Their global instruction files (CLAUDE.md / AGENTS.md) are never touched.
+    """
     existing_manifest = load_manifest(paths) or {}
     now = _utc_now_iso()
     backup_dir = paths.backups_dir / f"install-{_utc_stamp()}"
@@ -241,6 +662,22 @@ def install_overtone(
     if paths.disabled_dir.exists():
         shutil.rmtree(paths.disabled_dir, ignore_errors=True)
 
+    detected = _detect_agents(paths)
+    requested = {"claude_code": include_claude, "codex_cli": include_codex}
+    agents: dict[str, dict[str, str]] = dict(existing_manifest.get("agents", {}))
+    integrated: list[str] = []
+    warnings: list[str] = []
+    for agent, include in requested.items():
+        if not (detected[agent] if include is None else include):
+            continue
+        try:
+            _install_agent(paths, agent, resolved_cmd, backup_dir, backups)
+        except (OSError, ValueError) as exc:
+            warnings.append(f"{AGENT_LABELS[agent]} integration skipped: {exc}")
+            continue
+        agents[agent] = _agent_targets(paths)[agent]
+        integrated.append(agent)
+
     managed_files = [str(paths.rule_file)]
     if cli_linked:
         managed_files.append(str(paths.cli_link))
@@ -266,6 +703,7 @@ def install_overtone(
                 "server_name": APP_NAME,
             }
         ],
+        "agents": agents,
         "user_config_files": [str(paths.config_file)],
         "disabled_dir": str(paths.disabled_dir),
         "backups": backups[-20:],
@@ -283,6 +721,15 @@ def install_overtone(
         "rule": str(paths.rule_file),
         "skill": str(paths.skill_dir / "SKILL.md"),
         "config_file": str(paths.config_file),
+        **{
+            agent: (
+                {"mcp_config": agents[agent]["config_file"], "skill": str(Path(agents[agent]["skill_dir"]) / "SKILL.md")}
+                if agent in integrated
+                else None
+            )
+            for agent in AGENT_LABELS
+        },
+        "warnings": warnings,
     }
 
 
@@ -317,6 +764,15 @@ def disable_overtone(paths: OvertonePaths) -> dict[str, Any]:
         shutil.move(str(paths.skill_dir), str(dest_skill))
         skill_parked = True
 
+    disabled_agents: list[str] = []
+    warnings: list[str] = []
+    for agent, target in manifest.get("agents", {}).items():
+        try:
+            _disable_agent(paths, agent, target, backup_dir)
+            disabled_agents.append(agent)
+        except (OSError, ValueError) as exc:
+            warnings.append(f"Failed disabling {AGENT_LABELS[agent]}: {exc}")
+
     manifest["enabled"] = False
     manifest["updated_at"] = _utc_now_iso()
     save_manifest(paths, manifest)
@@ -327,6 +783,8 @@ def disable_overtone(paths: OvertonePaths) -> dict[str, Any]:
         "mcp_disabled": mcp_disabled,
         "rule_parked": rule_parked,
         "skill_parked": skill_parked,
+        "agents": disabled_agents,
+        "warnings": warnings,
     }
 
 
@@ -367,6 +825,15 @@ def enable_overtone(paths: OvertonePaths, *, mcp_command: str | None = None) -> 
     elif not paths.skill_dir.exists():
         _copy_skill_template(paths.skill_dir)
 
+    enabled_agents: list[str] = []
+    warnings: list[str] = []
+    for agent, target in manifest.get("agents", {}).items():
+        try:
+            _enable_agent(paths, agent, target, resolved_cmd, mcp_command, backup_dir)
+            enabled_agents.append(agent)
+        except (OSError, ValueError) as exc:
+            warnings.append(f"Failed enabling {AGENT_LABELS[agent]}: {exc}")
+
     manifest["enabled"] = True
     manifest["updated_at"] = _utc_now_iso()
     save_manifest(paths, manifest)
@@ -377,6 +844,8 @@ def enable_overtone(paths: OvertonePaths, *, mcp_command: str | None = None) -> 
         "mcp_config": str(paths.mcp_config_file),
         "rule": str(paths.rule_file),
         "skill": str(paths.skill_dir / "SKILL.md"),
+        "agents": enabled_agents,
+        "warnings": warnings,
     }
 
 
@@ -491,6 +960,9 @@ def get_status(paths: OvertonePaths) -> dict[str, Any]:
     installed = manifest is not None
     enabled = bool(manifest.get("enabled", False)) if manifest else (mcp_registered and not mcp_disabled and rule_active)
 
+    records = manifest.get("agents", {}) if manifest else {}
+    detected = _detect_agents(paths)
+
     return {
         "name": APP_NAME,
         "version": manifest.get("version", __version__) if manifest else __version__,
@@ -514,6 +986,7 @@ def get_status(paths: OvertonePaths) -> dict[str, Any]:
             "skill_path": str(paths.skill_dir / "SKILL.md"),
             "skill_active": skill_active,
         },
+        **{agent: _agent_status(paths, agent, records.get(agent), detected[agent]) for agent in AGENT_LABELS},
         "data": inspect_user_data(paths),
     }
 
@@ -581,6 +1054,23 @@ def uninstall_overtone(
         if sd.exists():
             shutil.rmtree(sd)
             removed.append(str(sd))
+
+    # With a manifest, only agents it recorded are touched.
+    agent_records = manifest.get("agents", {}) if manifest else _agent_targets(paths)
+    for agent, target in agent_records.items():
+        config_file, skill_dir = Path(target["config_file"]), Path(target["skill_dir"])
+        try:
+            if agent == "claude_code":
+                entry_removed = _set_claude_entry(config_file, None)
+            else:
+                entry_removed = _remove_codex_entry(config_file)
+            if entry_removed:
+                removed.append(f"mcp:{APP_NAME} in {config_file}")
+        except (OSError, ValueError) as exc:
+            warnings.append(f"Failed updating {config_file}: {exc}")
+        if skill_dir.name == APP_NAME and skill_dir.exists():
+            shutil.rmtree(skill_dir)
+            removed.append(str(skill_dir))
 
     cli_link_str = manifest.get("cli_link") if manifest else str(paths.cli_link)
     if cli_link_str:

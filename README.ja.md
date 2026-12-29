@@ -75,11 +75,13 @@ curl -fsSL https://raw.githubusercontent.com/unmutesystems/overtone/main/install
 - ユーザー設定: `~/.config/overtone/config.yaml`
 - CLI コマンド: `~/.local/bin/overtone`
 - Antigravity 統合: MCP サーバー `overtone`、極小常時ルール（`~/.gemini/config/rules/overtone.md`）、オンデマンド手順スキル（`~/.gemini/config/skills/overtone/SKILL.md`）
+- Claude Code 統合（検出時）: `~/.claude.json` に Artifacts 専用 MCP サーバー `overtone`（`serve --profile artifacts`）、スキル `~/.claude/skills/overtone/SKILL.md`（`CLAUDE.md` は変更しません）
+- Codex CLI 統合（検出時）: `~/.codex/config.toml` に同じ MCP サーバー、スキル `~/.codex/skills/overtone/SKILL.md`
 
 ### 2. 起動とブラウザ／PWA 利用
 
 ```sh
-overtone status   # Antigravity 統合と Claude / Codex サブスク認証を確認
+overtone status   # Antigravity / Claude Code / Codex CLI 統合とサブスク認証を確認
 overtone start    # ローカル Dispatcher ＆ Web/PWA サーバーを起動 (http://127.0.0.1:8798)
 ```
 
@@ -196,9 +198,9 @@ overtone stop && overtone start
 | コマンド | 機能 |
 |---|---|
 | `overtone install` | 設定・MCP・Always-on Rule・Skill・CLI リンクをインストール |
-| `overtone enable` / `disable` | 設定・履歴を保持したまま Antigravity 統合を有効化／無効化 |
+| `overtone enable` / `disable` | 設定・履歴を保持したまま Antigravity / Claude Code / Codex CLI 統合を有効化／無効化 |
 | `overtone start` / `stop` | Dispatcher ＆ Web UI サーバーの起動／停止（`pty_daemon` は維持） |
-| `overtone status` | インストール・デーモン・Antigravity 統合・認証・タスク件数を表示 |
+| `overtone status` | インストール・デーモン・各エージェント統合・認証・タスク件数を表示 |
 | `overtone gui` | サーバーを起動してブラウザを開く |
 | `overtone agents` / `tasks` | エージェント／タスク一覧とトークン消費を表示 |
 | `overtone usage` | 使用量サマリー・軸別集計（`--group-by`）・CSV 出力（`--export csv`） |

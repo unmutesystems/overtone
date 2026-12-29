@@ -7,6 +7,9 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 ローカル MCP `overtone` で専門エージェントを統括する。委譲手順・待機・エラー対処・Artifact 作成は `overtone` スキルを参照。
 
+- **Artifact**: ユーザーへ図解・確認依頼を見せるときは `publish_artifact` で URL を提示し、回答は `get_artifact` で受け取る。
+- **外部 MCP 調査**: サブエージェントに外部 MCP（Notion 等）の参照が必要なときだけ `submit_task` に `allow_mcp=true` を指定する（既定は無効）。
+
 ## 1. 3段階の委譲判定
 
 - **直接対応**: 質問・軽い調査・1〜2ファイルの明確な小修正（低リスク）は委譲せず完了。

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
+import pytest
+
+from overtone import cli
 from overtone.adapters.mock import MockBehavior
 from overtone.lifecycle import (
     OvertonePaths,
@@ -40,6 +44,9 @@ def _paths(tmp_path: Path) -> OvertonePaths:
         config_dir=tmp_path / "config" / "overtone",
         bin_dir=tmp_path / "bin",
         gemini_config_dir=tmp_path / "gemini-config",
+        claude_config_file=tmp_path / "home" / ".claude.json",
+        claude_dir=tmp_path / "home" / ".claude",
+        codex_dir=tmp_path / "home" / ".codex",
     )
     _seed_existing_user_antigravity(paths.gemini_config_dir)
     return paths
@@ -102,3 +109,219 @@ async def test_uninstall_preserves_worktrees_and_branches_until_confirmed(
     assert not wt_path.exists()
     assert any(br["status"] == "kept_unmerged" for br in res_purge["branch_results"])
     assert git(sample_git_repo, "show-ref", "--verify", "refs/heads/agent/wt-keep")
+
+
+CODEX_USER_CONFIG = """# my codex settings
+model = "gpt-6.3-astra"  # keep this comment
+notes = \'\'\'
+[mcp_servers.overtone]
+\'\'\'
+matrix = [
+  [1, 2],
+]
+
+[mcp_servers.notion]
+url = "https://example.invalid/mcp"
+
+# trusted projects
+[projects."/home/someone/repo"]
+trust_level = "trusted"
+"""
+
+CLAUDE_USER_CONFIG = {
+    "numStartups": 7,
+    "projects": {"/repo": {"history": ["日本語", "\ud83d"]}},
+    "mcpServers": {"notion": {"type": "http", "url": "https://example.invalid/mcp"}},
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_agent_binaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Detection must depend only on the tmp_path fixtures, not on what this machine has installed."""
+    monkeypatch.setattr("overtone.lifecycle.shutil.which", lambda _name: None)
+
+
+def _seed_agents(paths: OvertonePaths) -> None:
+    paths.claude_dir.mkdir(parents=True)
+    paths.codex_dir.mkdir(parents=True)
+    paths.claude_config_file.write_text(json.dumps(CLAUDE_USER_CONFIG), encoding="utf-8")
+    paths.claude_config_file.chmod(0o600)
+    paths.codex_config_file.write_text(CODEX_USER_CONFIG, encoding="utf-8")
+    (paths.claude_dir / "CLAUDE.md").write_text("mine\n", encoding="utf-8")
+    (paths.codex_dir / "AGENTS.md").write_text("mine\n", encoding="utf-8")
+
+
+def _claude(paths: OvertonePaths) -> dict:
+    return json.loads(paths.claude_config_file.read_text(encoding="utf-8"))
+
+
+def _codex(paths: OvertonePaths) -> dict:
+    return tomllib.loads(paths.codex_config_file.read_text(encoding="utf-8"))
+
+
+def test_claude_and_codex_lifecycle(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+
+    res = install_overtone(paths, mcp_command="/opt/overtone", link_cli=False)
+    assert res["warnings"] == []
+    assert res["claude_code"] and res["codex_cli"]
+    expected_args = ["serve", "--profile", "artifacts"]
+    claude = _claude(paths)
+    assert claude["mcpServers"]["overtone"]["args"] == expected_args
+    assert claude["mcpServers"]["overtone"]["command"] == "/opt/overtone"
+    assert claude["mcpServers"]["notion"] == CLAUDE_USER_CONFIG["mcpServers"]["notion"]
+    assert claude["projects"] == CLAUDE_USER_CONFIG["projects"]
+    assert claude["numStartups"] == 7
+    assert paths.claude_config_file.stat().st_mode & 0o777 == 0o600
+    codex_text = paths.codex_config_file.read_text(encoding="utf-8")
+    assert codex_text.startswith(CODEX_USER_CONFIG)
+    entry = _codex(paths)["mcp_servers"]["overtone"]
+    assert entry == {
+        "command": "/opt/overtone",
+        "args": expected_args,
+        "env_vars": ["OVERTONE_TERMINAL_ID"],
+        "env": {"OVERTONE_CONFIG": str(paths.config_file)},
+    }
+    for skill_dir in (paths.claude_skill_dir, paths.codex_skill_dir):
+        text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: overtone" in text and "publish_artifact" in text
+    backups = load_manifest(paths)["backups"]
+    assert any(b.endswith(".claude.json") for b in backups)
+    assert any(b.endswith("config.toml") for b in backups)
+
+    # Reinstalling is idempotent.
+    install_overtone(paths, mcp_command="/opt/overtone", link_cli=False)
+    assert paths.codex_config_file.read_text(encoding="utf-8") == codex_text
+    assert _claude(paths) == claude
+
+    # The user's own additions to the entries survive disable/enable and reinstall.
+    claude["mcpServers"]["overtone"]["env"]["EXTRA"] = "1"
+    paths.claude_config_file.write_text(json.dumps(claude), encoding="utf-8")
+
+    assert disable_overtone(paths)["warnings"] == []
+    assert "overtone" not in _claude(paths)["mcpServers"]
+    assert "notion" in _claude(paths)["mcpServers"]
+    assert _codex(paths)["mcp_servers"]["overtone"]["enabled"] is False
+    assert not paths.claude_skill_dir.exists() and not paths.codex_skill_dir.exists()
+    disable_overtone(paths)  # twice must not lose the parked state
+    status = get_status(paths)
+    assert status["claude_code"]["mcp_disabled"] and status["codex_cli"]["mcp_disabled"]
+    assert not status["claude_code"]["skill_active"] and not status["codex_cli"]["skill_active"]
+
+    assert enable_overtone(paths)["warnings"] == []
+    assert _claude(paths) == claude
+    assert paths.codex_config_file.read_text(encoding="utf-8") == codex_text
+    status = get_status(paths)
+    for agent in ("claude_code", "codex_cli"):
+        assert status[agent]["managed"] and status[agent]["mcp_registered"] and status[agent]["skill_active"]
+        assert not status[agent]["mcp_disabled"]
+
+    assert uninstall_overtone(paths)["warnings"] == []
+    assert _claude(paths) == CLAUDE_USER_CONFIG
+    assert paths.codex_config_file.read_text(encoding="utf-8") == CODEX_USER_CONFIG
+    assert not paths.claude_skill_dir.exists() and not paths.codex_skill_dir.exists()
+    assert (paths.claude_dir / "CLAUDE.md").read_text(encoding="utf-8") == "mine\n"
+    assert (paths.codex_dir / "AGENTS.md").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_codex_existing_entry_keeps_user_keys_and_subtables(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.codex_dir.mkdir(parents=True)
+    original = (
+        "[mcp_servers.overtone]  # mine\r\n"
+        'command = "old"\r\n'
+        "args = [\r\n"
+        '  "serve",\r\n'
+        "]\r\n"
+        "startup_timeout_sec = 30\r\n"
+        'env = { KEEP = "1" }\r\n'
+        "\r\n"
+        "[mcp_servers.overtone.tools.publish_artifact]\r\n"
+        'approval_mode = "approve"\r\n'
+        "\r\n"
+        "[tui]\r\n"
+        "x = 1"
+    )
+    paths.codex_config_file.write_bytes(original.encode())
+
+    assert install_overtone(paths, mcp_command="/opt/overtone", link_cli=False)["warnings"] == []
+    entry = _codex(paths)["mcp_servers"]["overtone"]
+    assert entry["command"] == "/opt/overtone"
+    assert entry["args"] == ["serve", "--profile", "artifacts"]
+    assert entry["startup_timeout_sec"] == 30
+    assert entry["env"] == {"KEEP": "1", "OVERTONE_CONFIG": str(paths.config_file)}
+    assert entry["tools"]["publish_artifact"] == {"approval_mode": "approve"}
+    written = paths.codex_config_file.read_bytes()
+    assert b"# mine" in written and written.count(b"\n") == written.count(b"\r\n")
+
+    uninstall_overtone(paths)
+    assert _codex(paths) == {"tui": {"x": 1}}
+
+
+@pytest.mark.parametrize(
+    "codex_config",
+    ["this is = = not toml\n", '[mcp_servers]\novertone = { command = "mine" }\n'],
+)
+def test_uneditable_agent_configs_are_left_untouched(tmp_path: Path, codex_config: str) -> None:
+    paths = _paths(tmp_path)
+    paths.codex_dir.mkdir(parents=True)
+    paths.codex_config_file.write_text(codex_config, encoding="utf-8")
+    paths.claude_config_file.write_text("{broken", encoding="utf-8")
+
+    res = install_overtone(paths, link_cli=False)
+    assert res["claude_code"] is None and res["codex_cli"] is None
+    assert len(res["warnings"]) == 2
+    assert load_manifest(paths)["agents"] == {}
+    assert get_status(paths)["antigravity"]["mcp_registered"]
+    uninstall_overtone(paths)
+    assert paths.codex_config_file.read_text(encoding="utf-8") == codex_config
+    assert paths.claude_config_file.read_text(encoding="utf-8") == "{broken"
+
+
+def test_undetected_agents_are_not_created(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+
+    res = install_overtone(paths, link_cli=False)
+    assert res["claude_code"] is None and res["codex_cli"] is None and res["warnings"] == []
+    disable_overtone(paths)
+    enable_overtone(paths)
+    status = get_status(paths)
+    for agent in ("claude_code", "codex_cli"):
+        assert not status[agent]["detected"] and not status[agent]["managed"]
+    # A user's own files created later are not Overtone's to remove.
+    paths.claude_skill_dir.mkdir(parents=True)
+    uninstall_overtone(paths)
+    assert paths.claude_skill_dir.exists()
+    assert not paths.claude_config_file.exists() and not paths.codex_dir.exists()
+
+
+def test_include_overrides(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+
+    res = install_overtone(paths, link_cli=False, include_claude=True, include_codex=False)
+    assert res["claude_code"] and res["codex_cli"] is None
+    assert "overtone" in _claude(paths)["mcpServers"]
+    assert not paths.codex_dir.exists()
+
+
+def test_cli_passes_agent_paths_and_prints_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    argv = [
+        "--install-dir", str(paths.install_dir),
+        "--config-dir", str(paths.config_dir),
+        "--bin-dir", str(paths.bin_dir),
+        "--gemini-config-dir", str(paths.gemini_config_dir),
+        "--claude-config-file", str(paths.claude_config_file),
+        "--claude-dir", str(paths.claude_dir),
+        "--codex-dir", str(paths.codex_dir),
+    ]
+
+    assert cli.main(["install", "--no-cli-link", *argv]) == 0
+    out = capsys.readouterr().out
+    assert str(paths.claude_config_file) in out and str(paths.codex_config_file) in out
+
+    assert cli.main(["status", "--no-auth-check", *argv]) == 0
+    out = capsys.readouterr().out
+    assert "Claude Code integration:" in out and "Codex CLI integration:" in out
