@@ -9,7 +9,7 @@ import { UNCATEGORIZED, useOrder } from "./useOrder";
 import { SplitHandle } from "./SplitHandle";
 import { BrandLogo } from "./BrandLogo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import type { AgentSummary, ArtifactSummary, TerminalPreset, TerminalSession } from "../types";
 import { CopyButton, Empty, errorText, Icon, readPreference, savePreference, SidebarToggle, useSidebar } from "./shared";
 import { DOTS, trimSlash, type Dot, type TerminalStatus } from "./terminalStatus";
@@ -268,6 +268,14 @@ export function TerminalsView({
   const [cwd, setCwd] = useState(() => readPreference(CWD_KEY) ?? "");
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState("");
+  // The resolved directory that the launcher offers to create.
+  const [missingCwd, setMissingCwd] = useState<string | null>(null);
+  // Bumped whenever the offer is dismissed, so that a late reply cannot bring up a stale one.
+  const launchSeq = useRef(0);
+  const dismissMissingCwd = useCallback(() => {
+    launchSeq.current += 1;
+    setMissingCwd(null);
+  }, []);
   const [editingHeader, setEditingHeader] = useState<string | null>(null);
   const [statusHost, setStatusHost] = useState<HTMLDivElement | null>(null);
   const [shellStatusHost, setShellStatusHost] = useState<HTMLDivElement | null>(null);
@@ -396,7 +404,31 @@ export function TerminalsView({
     [agents, newestFirst]
   );
 
-  const spawnTerminal = async (nextPreset: TerminalPreset, nextCwd?: string, nextTitle?: string, dockParent?: string) => {
+  useEffect(() => {
+    if (!active || !launching) dismissMissingCwd();
+  }, [active, launching, dismissMissingCwd]);
+
+  useEffect(() => {
+    if (missingCwd === null || creating) return;
+    const onKey = (e: KeyboardEvent) => {
+      // Escape also cancels an IME conversion.
+      if (e.key === "Escape" && !e.isComposing) dismissMissingCwd();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [missingCwd, creating, dismissMissingCwd]);
+
+  const spawnTerminal = async (
+    nextPreset: TerminalPreset,
+    nextCwd?: string,
+    nextTitle?: string,
+    { dockParent, createCwd, onMissingCwd }: {
+      dockParent?: string;
+      createCwd?: boolean;
+      /** Returns whether it took over the error. */
+      onMissingCwd?: (path: string) => boolean;
+    } = {},
+  ) => {
     setCreating(true);
     // Start the TUI close to its final size; the pane sends the exact size once attached.
     const width = main.current?.clientWidth ?? 0;
@@ -410,6 +442,7 @@ export function TerminalsView({
         preset: nextPreset,
         cwd: nextCwd?.trim() || undefined,
         title: nextTitle?.trim() || undefined,
+        create_cwd: createCwd,
         ...size,
       });
       toast("info", `Created “${session.title}”.`);
@@ -423,6 +456,8 @@ export function TerminalsView({
       }
       return true;
     } catch (e) {
+      const path = e instanceof ApiError && e.code === "CWD_NOT_FOUND" ? e.payload.cwd : undefined;
+      if (typeof path === "string" && onMissingCwd?.(path)) return false;
       toast("error", `Could not create terminal: ${errorText(e)}`);
       return false;
     } finally {
@@ -443,7 +478,26 @@ export function TerminalsView({
     event.preventDefault();
     savePreference(PRESET_KEY, preset);
     savePreference(CWD_KEY, cwd);
-    if (await spawnTerminal(preset, cwd, title)) setTitle("");
+    dismissMissingCwd();
+    const seq = launchSeq.current;
+    const onMissingCwd = (path: string) => {
+      if (seq !== launchSeq.current) return false;
+      setMissingCwd(path);
+      return true;
+    };
+    if (await spawnTerminal(preset, cwd, title, { onMissingCwd })) setTitle("");
+  };
+
+  const createDirectory = async (path: string) => {
+    savePreference(PRESET_KEY, preset);
+    const launched = await spawnTerminal(preset, path, title, { createCwd: true });
+    dismissMissingCwd();
+    if (launched) setTitle("");
+  };
+
+  const changeCwd = (next: string) => {
+    setCwd(next);
+    dismissMissingCwd();
   };
 
   const close = async (session: TerminalSession) => {
@@ -706,7 +760,7 @@ export function TerminalsView({
                   list="term-cwd-options"
                   spellCheck={false}
                   value={cwd}
-                  onChange={(e) => setCwd(e.target.value)}
+                  onChange={(e) => changeCwd(e.target.value)}
                 />
                 <datalist id="term-cwd-options">
                   {cwdOptions.map((path) => (
@@ -723,7 +777,7 @@ export function TerminalsView({
                         className={cwd === path ? "chip on" : "chip"}
                         aria-pressed={cwd === path}
                         title={path}
-                        onClick={() => setCwd(path)}
+                        onClick={() => changeCwd(path)}
                       >
                         {shortPath(path, cwdOptions)}
                       </button>
@@ -752,6 +806,18 @@ export function TerminalsView({
                   onChange={(e) => setTitle(e.target.value)}
                 />
               </fieldset>
+              {missingCwd !== null && (
+                <div className="term-mkdir" role="alert">
+                  <p>Directory does not exist: <code>{missingCwd}</code></p>
+                  <div>
+                    <button type="button" className="btn btn-primary" disabled={creating}
+                      onClick={() => createDirectory(missingCwd)}>
+                      Create &amp; launch
+                    </button>
+                    <button type="button" className="btn" disabled={creating} onClick={dismissMissingCwd}>Cancel</button>
+                  </div>
+                </div>
+              )}
               <button type="submit" className="btn btn-primary term-start" disabled={creating}>
                 {creating ? "Starting…" : "Start"}
               </button>
@@ -815,7 +881,7 @@ export function TerminalsView({
                   disabled={creating}
                   onClick={() => shellSession
                     ? changePanel(shellOpen ? "none" : "shell")
-                    : spawnTerminal("shell", currentSession.cwd, undefined, currentSession.terminal_id)}
+                    : spawnTerminal("shell", currentSession.cwd, undefined, { dockParent: currentSession.terminal_id })}
                 >
                   <Icon name="shell" />
                   <span>Shell</span>

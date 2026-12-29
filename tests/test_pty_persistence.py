@@ -144,9 +144,11 @@ async def test_validation_errors_and_client_environment(
     state_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr = RemoteTerminalManager(make_test_config(state_dir))
-    for kwargs in ({"preset": "bash"}, {"cwd": str(tmp_path / "missing")}, {"cols": "80"}):
+    for kwargs in ({"preset": "bash"}, {"cols": "80"}):
         with pytest.raises(ValueError, match="^INVALID_"):
             mgr.create(**kwargs)
+    with pytest.raises(ValueError, match="^CWD_NOT_FOUND"):
+        mgr.create(cwd=str(tmp_path / "missing"))
     with pytest.raises(TypeError):
         mgr.create(unknown=1)
     with pytest.raises(ValueError, match="^TERMINAL_NOT_FOUND"):
@@ -154,6 +156,9 @@ async def test_validation_errors_and_client_environment(
     assert sidecar_pids(state_dir) == []
 
     session = mgr.create()
+    made = tmp_path / "made" / "nested"
+    assert mgr.create(cwd=str(made), create_cwd=True).to_dict()["cwd"] == str(made)
+    assert made.is_dir()
     with pytest.raises(ValueError, match="^INVALID_REQUEST"):
         session.resize(0, 40)
     with pytest.raises(ValueError, match="^INVALID_REQUEST"):

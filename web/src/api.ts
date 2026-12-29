@@ -18,6 +18,15 @@ import type {
   TerminalTranscriptResponse,
 } from "./types";
 
+/** An error response, with the server's 'error_code' and the whole body. */
+export class ApiError extends Error {
+  readonly code: string;
+  constructor(message: string, readonly status: number, readonly payload: Record<string, unknown>) {
+    super(message);
+    this.code = typeof payload.error_code === "string" ? payload.error_code : "";
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const text = await res.text();
@@ -28,12 +37,13 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(`HTTP ${res.status}: Expected a JSON response (${url})`);
   }
   if (!res.ok) {
-    const message = (data as { error?: unknown } | null)?.error;
+    const payload = (data ?? {}) as Record<string, unknown>;
+    const message = payload.error;
     // Keep the status for outage grouping even when a gateway sends JSON.
     if (res.status >= 500 && typeof message === "string" && message && !message.startsWith(`HTTP ${res.status}`)) {
-      throw new Error(`HTTP ${res.status}: ${message}`);
+      throw new ApiError(`HTTP ${res.status}: ${message}`, res.status, payload);
     }
-    throw new Error(typeof message === "string" && message ? message : `HTTP ${res.status}`);
+    throw new ApiError(typeof message === "string" && message ? message : `HTTP ${res.status}`, res.status, payload);
   }
   return data as T;
 }
@@ -150,7 +160,9 @@ export const api = {
       `/api/terminals/${encodeURIComponent(terminalId)}/transcript${query.size ? `?${query}` : ""}`
     );
   },
-  createTerminal: (body: { preset?: TerminalPreset; cwd?: string; cols?: number; rows?: number; title?: string }) =>
+  createTerminal: (body: {
+    preset?: TerminalPreset; cwd?: string; cols?: number; rows?: number; title?: string; create_cwd?: boolean;
+  }) =>
     fetchJson<TerminalSession>("/api/terminals", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

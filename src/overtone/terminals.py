@@ -862,6 +862,25 @@ def _build_argv(config: DispatcherConfig, preset: str, env: dict[str, str]) -> l
     return [os.path.abspath(resolved), *argv[1:]]
 
 
+class CwdNotFoundError(ValueError):
+    """The working directory does not exist yet; retrying with create_cwd=True creates it."""
+
+    def __init__(self, cwd: str) -> None:
+        super().__init__(f"CWD_NOT_FOUND: '{cwd}' does not exist.")
+        self.cwd = cwd
+
+
+def _check_creatable(workdir: str) -> None:
+    """Refuse a missing `workdir` that creating directories cannot produce, so that nobody is offered to."""
+    ancestor = workdir
+    while not os.path.lexists(ancestor) and ancestor != os.path.dirname(ancestor):
+        ancestor = os.path.dirname(ancestor)
+    if "\0" in workdir or not os.path.isdir(ancestor):
+        raise ValueError(f"INVALID_CWD: '{workdir}' is not a directory.")
+    if ancestor != workdir and not os.access(ancestor, os.W_OK | os.X_OK):
+        raise ValueError(f"INVALID_CWD: cannot create '{workdir}': permission denied in '{ancestor}'.")
+
+
 def plan_launch(
     config: DispatcherConfig,
     preset: str = "shell",
@@ -870,23 +889,34 @@ def plan_launch(
     cols: int = 80,
     rows: int = 24,
     title: str | None = None,
+    create_cwd: bool = False,
 ) -> dict[str, Any]:
     """Validate a create() request and resolve it to the JSON-compatible arguments of TerminalManager.spawn().
 
     This runs in the client, so a long-lived sidecar never applies an outdated config or environment.
+    A missing cwd raises CwdNotFoundError, unless create_cwd is set and it is created here.
     """
     if preset not in PRESETS:
         raise ValueError(f"INVALID_REQUEST: preset must be one of {', '.join(PRESETS)}.")
     if cwd is not None and not isinstance(cwd, str):
         raise ValueError("INVALID_REQUEST: 'cwd' must be a string.")
+    if not isinstance(create_cwd, bool):
+        raise ValueError("INVALID_REQUEST: 'create_cwd' must be a boolean.")
     cols, rows = _winsize(cols, "cols"), _winsize(rows, "rows")
 
     terminal_id = f"term-{uuid.uuid4().hex}"
     env = _build_env(config, terminal_id)
     workdir = os.path.abspath(os.path.expanduser(cwd or env["HOME"]))
-    if not os.path.isdir(workdir):
-        raise ValueError(f"INVALID_CWD: '{workdir}' is not a directory.")
+    _check_creatable(workdir)
+    # Resolved first, so that a launch which cannot succeed neither offers nor creates a directory.
     argv = _build_argv(config, preset, env)
+    if not os.path.isdir(workdir):
+        if not create_cwd:
+            raise CwdNotFoundError(workdir)
+        try:
+            os.makedirs(workdir, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"INVALID_CWD: cannot create '{workdir}': {exc.strerror or exc}.") from exc
     env["PWD"] = workdir
     return {
         "terminal_id": terminal_id,

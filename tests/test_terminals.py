@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -17,7 +18,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from overtone import terminals as terminals_mod
 from overtone.dispatcher import AgentDispatcher
-from tests.conftest import asgi_client, git, make_dispatcher, running, serve
+from tests.conftest import asgi_client, git, make_dispatcher, make_test_config, running, serve
 
 
 @pytest.fixture(autouse=True)
@@ -441,3 +442,69 @@ async def test_session_metadata_and_rename(dispatcher: AgentDispatcher, tmp_path
         assert (await client.patch("/api/terminals/nope", json={"title": "x"})).status_code == 404
         evil = {"Origin": "https://evil.example"}
         assert (await client.patch(url, json={"title": "x"}, headers=evil)).status_code == 403
+
+
+async def test_create_missing_cwd(dispatcher: AgentDispatcher, base_url: str, tmp_path: Path) -> None:
+    missing = tmp_path / "new" / "nested"
+    async with httpx.AsyncClient(base_url=base_url) as client:
+        for body in ({"cwd": str(missing)}, {"cwd": str(missing), "create_cwd": False}):
+            reply = await client.post("/api/terminals", json=body)
+            assert reply.status_code == 400
+            assert reply.json()["error_code"] == "CWD_NOT_FOUND"
+            assert reply.json()["cwd"] == str(missing)
+        reply = await client.post("/api/terminals", json={"cwd": "~/later"})
+        assert reply.json()["cwd"] == str(tmp_path / "home" / "later")
+        assert not missing.parent.exists()
+
+        reply = await client.post("/api/terminals", json={"cwd": str(missing), "create_cwd": True})
+        assert reply.status_code == 201
+        assert reply.json()["cwd"] == str(missing)
+        assert missing.is_dir()
+        # An existing directory is not an error with the flag set.
+        reply = await client.post("/api/terminals", json={"cwd": str(missing), "create_cwd": True})
+        assert reply.status_code == 201
+
+
+@pytest.mark.parametrize("create_cwd", [False, True])
+def test_plan_launch_never_offers_to_create_over_a_file(tmp_path: Path, create_cwd: bool) -> None:
+    file = tmp_path / "file"
+    file.write_text("x")
+    (tmp_path / "to-file").symlink_to(file)
+    (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
+    for path in (file, tmp_path / "to-file", tmp_path / "dangling", file / "sub", tmp_path / "dangling" / "sub"):
+        with pytest.raises(ValueError, match="^INVALID_CWD:"):
+            terminals_mod.plan_launch(make_test_config(tmp_path / "state"), cwd=str(path), create_cwd=create_cwd)
+    assert file.read_text() == "x"
+    assert not (tmp_path / "nowhere").exists()
+
+
+@pytest.mark.parametrize("create_cwd", [False, True])
+def test_plan_launch_leaves_no_directory_when_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create_cwd: bool
+) -> None:
+    config = make_test_config(tmp_path / "state")
+    config.claude_code = replace(config.claude_code, binary=str(tmp_path / "no-such-binary"))
+    missing = tmp_path / "missing"
+    for preset, code in (("bash", "INVALID_REQUEST"), ("claude", "TERMINAL_COMMAND_NOT_FOUND")):
+        with pytest.raises(ValueError, match=f"^{code}:"):
+            terminals_mod.plan_launch(config, preset, str(missing), create_cwd=create_cwd)
+    for invalid in ("true", 1, None):
+        with pytest.raises(ValueError, match="^INVALID_REQUEST: 'create_cwd'"):
+            terminals_mod.plan_launch(config, cwd=str(missing), create_cwd=invalid)
+    assert not missing.exists()
+
+    # Permissions are faked, because root ignores them.
+    monkeypatch.setattr(os, "access", lambda *_args: False)
+    with pytest.raises(ValueError, match="^INVALID_CWD: .*permission denied"):
+        terminals_mod.plan_launch(config, cwd=str(missing), create_cwd=create_cwd)
+    assert not missing.exists()
+
+
+def test_plan_launch_reports_makedirs_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    config = make_test_config(tmp_path / "state")
+    monkeypatch.setattr(os, "makedirs", fail)
+    with pytest.raises(ValueError, match="^INVALID_CWD: cannot create .*Permission denied"):
+        terminals_mod.plan_launch(config, cwd=str(tmp_path / "missing"), create_cwd=True)

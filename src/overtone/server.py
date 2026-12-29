@@ -27,6 +27,7 @@ from overtone.config import PACKAGE_DIR, DispatcherConfig, load_config
 from overtone.dispatcher import AgentDispatcher
 from overtone.models import utc_now_iso
 from overtone.terminals import (
+    CwdNotFoundError,
     classify_peek_file,
     delete_upload,
     list_uploads,
@@ -164,7 +165,10 @@ async def _read_json_object(request: Request, *, enforce_limit: bool = True) -> 
 def _error_response(exc: Exception, status_code: int = 400) -> JSONResponse:
     msg = str(exc)
     code = msg.split(":", 1)[0] if ":" in msg and msg.split(":", 1)[0].isupper() else "ERROR"
-    return JSONResponse({"error": msg, "error_code": code}, status_code=status_code)
+    content = {"error": msg, "error_code": code}
+    if isinstance(exc, CwdNotFoundError):
+        content["cwd"] = exc.cwd
+    return JSONResponse(content, status_code=status_code)
 
 
 def create_http_app(
