@@ -5,6 +5,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { pathLinks } from "./pathLinks";
+import { captureOutput, plainText, type ShellOutput } from "./shellWriteback";
 import { parseArtifactId } from "./Markdown";
 import { resolvedTheme, subscribeTheme } from "./theme";
 import { Terminal, type ILinkProvider, type ILink, type ITheme } from "@xterm/xterm";
@@ -66,6 +67,8 @@ const palettes: Record<"light" | "dark", ITheme> = {
 export interface TerminalHandle {
   /** Writes text to the PTY as a paste. False when the socket is not connected. */
   paste: (text: string) => boolean;
+  captureOutput: () => ShellOutput;
+  submit: (text: string) => Promise<boolean>;
   focus: () => void;
 }
 
@@ -468,6 +471,18 @@ export function TerminalPane({
       paste: (text) => {
         if (!isOpen() || exited) return false;
         term.paste(text);
+        return true;
+      },
+      captureOutput: () => captureOutput(term),
+      submit: async (text) => {
+        const ws = socket;
+        const prompt = plainText(text);
+        if (!prompt.trim() || !isOpen() || disposed || exited) return false;
+        if (term.modes.bracketedPasteMode) term.paste(prompt);
+        else sendBracketedPaste(prompt); // Replay may have missed DECSET 2004.
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
+        if (socket !== ws || !isOpen() || disposed || exited) return false;
+        send("\r");
         return true;
       },
       focus: () => term.focus(),

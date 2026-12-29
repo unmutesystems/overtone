@@ -14,6 +14,7 @@ import type { AgentSummary, ArtifactSummary, TerminalPreset, TerminalSession } f
 import { CopyButton, Empty, errorText, Icon, readPreference, savePreference, SidebarToggle, useSidebar } from "./shared";
 import { DOTS, trimSlash, type Dot, type TerminalStatus } from "./terminalStatus";
 import { TerminalPane, type TerminalHandle } from "./TerminalPane";
+import { delivery, shellPrompt, type ShellOutput } from "./shellWriteback";
 
 const PRESETS: TerminalPreset[] = ["agy", "claude", "codex", "shell"];
 const PRESET_LABELS = { agy: "Antigravity", claude: "Claude", codex: "Codex", shell: "Shell" };
@@ -112,6 +113,43 @@ const hasFiles = (data: DataTransfer | null) => Boolean(data?.types.includes("Fi
 
 type Panel = "none" | "artifact" | "reader" | "attachments" | "files" | "shell";
 const DOCK_KEY = "overtone.terminal.dockedShells";
+
+function ShellSendBar({ output, onSend, onCancel }: {
+  output: ShellOutput;
+  onSend: (text: string, comment: string, form: HTMLFormElement) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [scope, setScope] = useState<keyof ShellOutput>(output.selection ? "selection" : "screen");
+  const [sending, setSending] = useState(false);
+  const text = output[scope];
+  const { inline, count } = useMemo(() => delivery(text), [text]);
+  return (
+    <form className="shell-send" onKeyDown={(e) => {
+      if (e.key === "Escape" && !e.nativeEvent.isComposing && !sending) onCancel();
+    }} onSubmit={async (e) => {
+      e.preventDefault();
+      if (sending || !text) return;
+      const comment = new FormData(e.currentTarget).get("comment");
+      setSending(true);
+      try {
+        await onSend(text, String(comment ?? ""), e.currentTarget);
+      } finally {
+        setSending(false);
+      }
+    }}>
+      <select aria-label="Shell output" disabled={sending} value={scope}
+        onChange={(e) => setScope(e.target.value as keyof ShellOutput)}>
+        {output.selection && <option value="selection">Selection</option>}
+        <option value="screen">Screen</option>
+        <option value="all">All</option>
+      </select>
+      <span role="status">{text ? `${inline ? "Inline" : "Log file"} · ${count}` : "No output to send"}</span>
+      <input name="comment" autoFocus disabled={sending} aria-label="Optional comment" placeholder="Optional comment" />
+      <button className="btn btn-sm btn-primary" disabled={sending || !text}>{sending ? "Sending…" : "Send"}</button>
+      <button type="button" className="btn btn-sm" disabled={sending} onClick={onCancel}>Cancel</button>
+    </form>
+  );
+}
 
 function readDocks(): Record<string, string> {
   try {
@@ -356,6 +394,9 @@ export function TerminalsView({
   const shellSession = current ? byId.get(docks[current]) : undefined;
   const shellId = shellSession?.terminal_id;
   const shellOpen = panel === "shell" && Boolean(shellSession);
+  const canSend = currentSession?.status === "running" && currentSession.preset !== "shell";
+  const [snapshot, setSnapshot] = useState<ShellOutput | null>(null);
+  useLayoutEffect(() => setSnapshot(null), [active, current, shellId, shellOpen, canSend]);
   const currentLink = currentSession && linkedArtifacts(currentSession, newestArtifacts, artifacts.seenIds);
   const currentPinned = current && pinnedArtifact?.terminalId === current ? pinnedArtifact : null;
   const openFileInPane = useCallback((path: string) => {
@@ -562,6 +603,38 @@ export function TerminalsView({
     }
     return { paths, failures };
   }, [current, sessions, refreshUploads]);
+
+  const sendShellOutput = async (text: string, comment: string, form: HTMLFormElement) => {
+    if (!current || !canSend) return;
+    const agent = handles.current.get(current);
+    if (!agent) return toast("error", "Agent disconnected. Could not submit shell output.");
+    const { inline, count } = delivery(text);
+    try {
+      let path: string | undefined;
+      if (!inline) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const file = new File([text], `shell-output-${timestamp}.log`, { type: "text/plain" });
+        const { paths, failures } = await uploadFiles([file], current);
+        if (!paths[0]) throw new Error(failures[0] || "Shell output upload failed.");
+        path = paths[0];
+      }
+      if (!form.isConnected) {
+        toast("info", "Shell log saved to Attachments. Send canceled.");
+        return;
+      }
+      if (!await agent.submit(shellPrompt(text, comment, path))) {
+        toast("error", "Agent disconnected. Could not submit shell output.");
+        return;
+      }
+      toast("info", `Sent shell ${inline ? "output" : "log"} to agent · ${count}`);
+      if (!form.isConnected) return;
+      setSnapshot(null);
+      if (narrowScreen.matches) changePanel("none");
+      agent.focus();
+    } catch (error) {
+      toast("error", errorText(error));
+    }
+  };
 
   const insertPaths = useCallback((terminalId: string, paths: string[]) => {
     const handle = handles.current.get(terminalId);
@@ -982,6 +1055,12 @@ export function TerminalsView({
             <BrandLogo name="shell" />
             <h2 title={shellSession?.cwd}>Shell</h2>
             <div className="shell-status" ref={setShellStatusHost} />
+            <button type="button" className="btn btn-sm" disabled={!canSend || !!snapshot}
+              onMouseDown={(e) => e.preventDefault()} onClick={() => {
+                const output = shellId && handles.current.get(shellId)?.captureOutput();
+                if (output) setSnapshot(output);
+                else toast("error", "Shell unavailable. Could not capture output.");
+              }}>Send to agent</button>
             <button type="button" className="btn btn-ghost icon-btn" title="Spin out to full terminal"
               aria-label="Spin out to full terminal" onClick={spinOut}>
               <Icon name="expand" />
@@ -1002,6 +1081,10 @@ export function TerminalsView({
               <Icon name="close" />
             </button>
           </header>
+          {snapshot && <ShellSendBar output={snapshot} onSend={sendShellOutput} onCancel={() => {
+            setSnapshot(null);
+            if (shellId) handles.current.get(shellId)?.focus();
+          }} />}
           <div className="term-stage" ref={shellStage}>
             {dragging === shellId && dropHint}
           </div>
