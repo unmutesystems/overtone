@@ -465,7 +465,7 @@ def test_perform_upgrade(cfg: DispatcherConfig, cdn: ReleaseServer, installation
     assert (result["upgraded"], result["previous_version"], result["version"]) == (True, __version__, NEW)
     assert result["restarted"] is True and installation.app_version == NEW
     state = read_upgrade_state(cfg)
-    assert (state["status"], state["target_version"]) == ("completed", NEW)
+    assert (state["status"], state["target_version"]) == ("succeeded", NEW)
     assert state["started_at"] and state["finished_at"]
     assert set(state) == {"status", "target_version", "message", "started_at", "finished_at"}
 
@@ -634,7 +634,7 @@ def test_handed_over_upgrade(
     perform_upgrade(elsewhere, installation.paths, from_daemon=True)
     assert updater.HANDOVER_ENV not in os.environ and not elsewhere.state_dir.exists()
     state = read_upgrade_state(cfg)
-    assert (state["status"], state["started_at"]) == ("completed", started["started_at"])
+    assert (state["status"], state["started_at"]) == ("succeeded", started["started_at"])
     os.close(updater._acquire_lock(cfg))
 
 

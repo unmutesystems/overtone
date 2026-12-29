@@ -207,6 +207,7 @@ Models use official versioned IDs directly (customizable in `~/.config/overtone/
 | `overtone wait <task_id...>` | Block via SSE until delegated tasks reach a terminal state |
 | `overtone resume <task_id>` | Manually resume a `rate_limited` task |
 | `overtone models` | Show model catalog and live subscription auth checks |
+| `overtone upgrade` | Check for and install the latest GitHub Release (SHA-256 verified, terminals stay alive) |
 | `overtone uninstall` | Safely remove Overtone-managed items using the install manifest |
 
 ---

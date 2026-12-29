@@ -3,28 +3,35 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.0.0] - 2026-12-30
+
+First major release of Overtone — the self-hosted multi-model Agentic Development Environment (ADE) cockpit for **Antigravity (Gemini)**, **Claude Code**, and **Codex CLI**.
+
+### Multi-Model Orchestration
+
+- Parallel task dispatch (up to 20 concurrent agents) across Claude (`claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`) and Codex (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna`) on your existing subscriptions, with strict paid-API guards and rate-limit wait/resume.
+- Opt-in external MCP access (`allow_mcp=true`) for research subagents while structurally preventing recursive delegation via CLI filters and `OVERTONE_SUBAGENT=1`.
+- Project × session orchestrator grouping (`{project}#{session}`), server-side search, project/scope filtering, and incremental pagination (`Load more`).
+- Event-driven `overtone wait` over SSE.
+
+### Terminals, Reader, Files & Docked Shell
+
+- Persistent Linux PTY terminals (`pty_daemon`) that survive HTTP daemon restarts and upgrades, with a prompt to create missing directories on `+ Add new`.
+- Real-time Markdown **Reader** with inline local image rendering (clickable for full preview), **Files** viewer (code highlight, Markdown, PDF, media), and streaming **Attachments** with no file-size cap.
+- Docked right-pane **Shell** with spin-out to a full terminal and hybrid **Send to agent** writeback (short selections/outputs sent inline; long outputs saved as `.log` attachments and auto-submitted).
+
+### Artifacts & Multi-Agent Integrations
+
+- Interactive HTML / Markdown / SVG **Artifacts** (`publish_artifact` / `get_artifact`) with automatic writeback notifications to linked terminals.
+- `overtone install` / `enable` / `disable` / `uninstall` automatically integrates **Antigravity**, **Claude Code** (`~/.claude.json` + skill), and **Codex CLI** (`~/.codex/config.toml` + skill) without modifying `CLAUDE.md` or `AGENTS.md`.
+- Passive 3-provider usage, quota, and storage analytics with zero LLM calls.
+
+### Release Distribution & In-App Self-Update
+
+- Rate-limit-free update checks via GitHub Releases CDN (`latest.json` with ETag & caching), in-app **Release Notes** modal from the topbar version badge, and SHA-256 verified one-click upgrades (`overtone upgrade` / GUI **Update**) with automatic rollback and browser reload.
+
 ## [0.2.0] - 2026-12-29
 
-Initial public release.
+Initial public preview.
 
-### Orchestration
-
-- Dispatch coding tasks to Claude Code and Codex CLI on your existing subscriptions, each in its own Git worktree.
-- Orchestration graph grouped by project and session, with server-side search and pagination.
-- `overtone wait` blocks until tasks finish, driven by the server's event stream.
-
-### Terminals and Reader
-
-- Browser terminals that keep running while the Overtone daemon restarts.
-- Reader view with Markdown, PDF, image, and diff previews, plus file attachments without an artificial size limit.
-- Docked Shell whose output can be sent to an agent inline or as an attached log.
-
-### Artifacts and integrations
-
-- Interactive artifacts for reviews and decisions, available to Antigravity, Claude Code, and Codex CLI over MCP.
-- Usage, quota, and estimated cost analytics collected without any LLM calls.
-
-### Install and updates
-
-- One-line installer, and a manifest-based uninstall that preserves your data.
-- In-app update check and `overtone upgrade`, with SHA-256 verified downloads. Open terminals survive the upgrade.
+- Multi-model orchestration dispatcher, Git worktree isolation, 3-pane Terminals/Reader/Files/Attachments/Shell, interactive Artifacts, and 3-provider Usage & Quotas.

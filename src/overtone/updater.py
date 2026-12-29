@@ -709,7 +709,7 @@ def _perform_locked(
         _write_state(cfg, target_version=version)
         if not force and not is_newer(version, previous_version):
             message = f"Overtone v{previous_version} is already up to date."
-            state = _write_state(cfg, status="completed", message=message, finished_at=utc_now_iso())
+            state = _write_state(cfg, status="succeeded", message=message, finished_at=utc_now_iso())
             return {"upgraded": False, "previous_version": previous_version, "version": previous_version, **state}
         if restart and not force:
             require_no_active_tasks(cfg)
@@ -752,7 +752,7 @@ def _perform_locked(
             _start_daemon(cfg, paths, daemon_address, config_path)
             restarted = True
         log(message)
-        state = _write_state(cfg, status="completed", message=message, finished_at=utc_now_iso())
+        state = _write_state(cfg, status="succeeded", message=message, finished_at=utc_now_iso())
         return {
             "upgraded": True,
             "previous_version": previous_version,

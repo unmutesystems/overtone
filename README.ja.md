@@ -208,6 +208,7 @@ overtone stop && overtone start
 | `overtone wait <task_id...>` | SSE 経由で委譲タスクの完了を待機 |
 | `overtone resume <task_id>` | `rate_limited` 待機中のタスクを手動再開 |
 | `overtone models` | モデル一覧とライブ認証検証結果を表示 |
+| `overtone upgrade` | 最新リリースを確認・SHA-256 検証付きで更新（稼働中ターミナルは維持） |
 | `overtone uninstall` | マニフェストに基づき Overtone 管理項目のみを安全に除去 |
 
 ---
