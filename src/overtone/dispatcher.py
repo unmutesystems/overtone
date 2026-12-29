@@ -347,6 +347,7 @@ class AgentDispatcher:
         extra_instructions: list[str] | None = None,
         task_id: str | None = None,
         orchestrator_session_id: str | None = None,
+        allow_mcp: bool = False,
     ) -> dict[str, Any]:
         if not purpose or not purpose.strip():
             raise ValueError("INVALID_SPEC: 'purpose' must be non-empty.")
@@ -419,6 +420,7 @@ class AgentDispatcher:
             external_project_id=external_project_id,
             external_task_id=external_task_id,
             human_effort_minutes=human_effort_minutes,
+            allow_mcp=bool(allow_mcp),
             parent_task_id=parent_task_id,
             reuse_worktree_from=reuse_worktree_from,
             extra_instructions=list(extra_instructions or []),
@@ -509,6 +511,7 @@ class AgentDispatcher:
             parent_task_id=task_id,
             reuse_worktree_from=reuse_from,
             extra_instructions=extra,
+            allow_mcp=parent_spec.allow_mcp,
         )
         self.store.add_event(
             task_id,

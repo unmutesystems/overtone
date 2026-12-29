@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from overtone.adapters.claude_code import (
     _MAX_STORED_STDOUT_LINE_CHARS,
     DELIVERABLE_END,
     DELIVERABLE_START,
+    SUBAGENT_ENV,
+    SUBAGENT_STRIPPED_ENV_VARS,
     _iter_stream_lines,
     detect_auth_error,
     detect_usage_limit,
@@ -45,6 +48,16 @@ _CODEX_AUTH_MARKERS = ("401 unauthorized", "token_expired", "refresh token", "co
 _TRY_AGAIN_AT_RE = re.compile(r"(?i)try again at")
 
 
+def _user_config_has_overtone_mcp() -> bool:
+    codex_home = os.environ.get("CODEX_HOME")
+    path = (Path(codex_home) if codex_home else Path.home() / ".codex") / "config.toml"
+    try:
+        servers = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers")
+    except (OSError, ValueError):
+        return False
+    return isinstance(servers, dict) and "overtone" in servers
+
+
 class CodexCliAdapter(AgentAdapter):
     """Runs Codex Astra / Sol / Luna via Codex CLI using the ChatGPT subscription only."""
 
@@ -64,7 +77,10 @@ class CodexCliAdapter(AgentAdapter):
 
     def _build_subscription_env(self) -> tuple[dict[str, str], list[str]]:
         blocked_present = detect_blocked_payg_env(blocked_vars=CODEX_PAYG_BLOCKED_ENV_VARS)
-        env = build_isolated_env(strip_vars=CLAUDE_PAYG_BLOCKED_ENV_VARS + CODEX_PAYG_BLOCKED_ENV_VARS)
+        env = build_isolated_env(
+            strip_vars=CLAUDE_PAYG_BLOCKED_ENV_VARS + CODEX_PAYG_BLOCKED_ENV_VARS + SUBAGENT_STRIPPED_ENV_VARS,
+            extra_env=SUBAGENT_ENV,
+        )
         local_bin = str(Path.home() / ".local" / "bin")
         path_val = env.get("PATH", "")
         if local_bin not in path_val.split(os.pathsep):
@@ -183,10 +199,14 @@ class CodexCliAdapter(AgentAdapter):
         )
 
     def _build_command(self, codex_bin: str, spec: TaskSpec, model: ModelConfig, workdir: Path) -> list[str]:
+        mcp_args = ["--ignore-user-config"]
+        if spec.allow_mcp:
+            # Codex rejects this override as an 'invalid transport' when the server is not configured.
+            mcp_args = ["-c", "mcp_servers.overtone.enabled=false"] if _user_config_has_overtone_mcp() else []
         cmd = [
             codex_bin,
             "exec",
-            "--ignore-user-config",
+            *mcp_args,
             "--ephemeral",
             "--no-subagents",
             "--skip-git-repo-check",

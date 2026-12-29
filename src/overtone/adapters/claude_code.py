@@ -10,7 +10,7 @@ import shutil
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 from overtone.adapters.base import AgentAdapter, AuthCheckResult, EventCallback, ExecutionOutcome
 from overtone.config import ModelConfig
@@ -29,6 +29,10 @@ from overtone.telemetry import (
 
 DELIVERABLE_START = "<<<DELIVERABLE_JSON>>>"
 DELIVERABLE_END = "<<<END_DELIVERABLE_JSON>>>"
+# Marks every subagent process tree so an Overtone MCP server started inside it exposes no tools.
+SUBAGENT_ENV = {"OVERTONE_SUBAGENT": "1"}
+# The daemon may itself run inside a terminal; subagents must not act on that terminal's behalf.
+SUBAGENT_STRIPPED_ENV_VARS = ("OVERTONE_TERMINAL_ID",)
 _STDOUT_READ_CHUNK_SIZE = 65536
 _MAX_STORED_STDOUT_LINE_CHARS = 16384
 
@@ -147,6 +151,28 @@ def parse_deliverable_block(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _load_user_mcp_config() -> tuple[dict[str, Any], list[str]]:
+    """Return ~/.claude.json's user-level MCP servers and claude.ai connector names, without Overtone."""
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, []
+    if not isinstance(data, dict):
+        return {}, []
+    servers = data.get("mcpServers")
+    connectors = data.get("claudeAiMcpEverConnected")
+    return (
+        {k: v for k, v in servers.items() if k != "overtone"} if isinstance(servers, dict) else {},
+        [c for c in connectors if isinstance(c, str)] if isinstance(connectors, list) else [],
+    )
+
+
+def _mcp_allow_rules(server_names: Iterable[str]) -> list[str]:
+    """Claude Code skips a bare 'mcp__*' allow rule, so each server also needs a rule naming it."""
+    rules = [f"mcp__{re.sub(r'[^A-Za-z0-9_-]', '_', name)}__*" for name in server_names]
+    return list(dict.fromkeys(["mcp__*", *rules]))
+
+
 class ClaudeCodeAdapter(AgentAdapter):
     """Runs Claude Fable / Opus / Sonnet via Claude Code CLI with stream-json passive telemetry."""
 
@@ -166,7 +192,9 @@ class ClaudeCodeAdapter(AgentAdapter):
 
     def _build_subscription_env(self) -> tuple[dict[str, str], list[str]]:
         blocked_present = detect_blocked_payg_env()
-        env = build_isolated_env(strip_vars=CLAUDE_PAYG_BLOCKED_ENV_VARS)
+        env = build_isolated_env(
+            strip_vars=CLAUDE_PAYG_BLOCKED_ENV_VARS + SUBAGENT_STRIPPED_ENV_VARS, extra_env=SUBAGENT_ENV
+        )
         local_bin = str(Path.home() / ".local" / "bin")
         path_val = env.get("PATH", "")
         if local_bin not in path_val.split(os.pathsep):
@@ -400,7 +428,7 @@ class ClaudeCodeAdapter(AgentAdapter):
     def _build_command(self, claude_bin: str, spec: TaskSpec, model: ModelConfig, workdir: Path) -> list[str]:
         cfg = self.config.claude_code
         permission_mode = cfg.permission_mode_readonly if spec.read_only else cfg.permission_mode_edit
-        allowed_tools = cfg.allowed_tools_readonly if spec.read_only else cfg.allowed_tools_edit
+        allowed_tools = list(cfg.allowed_tools_readonly if spec.read_only else cfg.allowed_tools_edit)
 
         cmd: list[str] = [
             claude_bin,
@@ -424,20 +452,28 @@ class ClaudeCodeAdapter(AgentAdapter):
         if cfg.setting_sources:
             cmd.extend(["--setting-sources", cfg.setting_sources])
 
-        if cfg.strict_mcp_config:
+        if spec.allow_mcp:
+            # Not strict: that would hide claude.ai connectors. User-level servers are passed explicitly
+            # because --setting-sources leaves out the user scope.
+            servers, connectors = _load_user_mcp_config()
+            if servers:
+                cmd.extend(["--mcp-config", json.dumps({"mcpServers": servers})])
+            allowed_tools.extend(_mcp_allow_rules([*servers, *connectors]))
+        elif cfg.strict_mcp_config:
             cmd.extend(["--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}})])
 
         if allowed_tools:
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
 
         disallowed = list(cfg.disallowed_tools)
+        if "mcp__overtone__*" not in disallowed:
+            disallowed.append("mcp__overtone__*")
         if not spec.use_worktree and not spec.read_only:
             for pattern in ("Bash(git commit*)", "Bash(git reset*)"):
                 if pattern not in disallowed:
                     disallowed.append(pattern)
 
-        if disallowed:
-            cmd.extend(["--disallowedTools", ",".join(disallowed)])
+        cmd.extend(["--disallowedTools", ",".join(disallowed)])
 
         cmd.extend(["--append-system-prompt", self._build_system_prompt(spec, workdir)])
         return cmd

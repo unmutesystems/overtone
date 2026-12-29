@@ -101,6 +101,8 @@ class TaskSpec:
     external_project_id: str | None = None
     external_task_id: str | None = None
     human_effort_minutes: float | None = None
+    # Opt-in: let the subagent use the user's external MCP servers (never Overtone itself).
+    allow_mcp: bool = False
     parent_task_id: str | None = None
     reuse_worktree_from: str | None = None
     extra_instructions: list[str] = field(default_factory=list)
@@ -132,6 +134,8 @@ class TaskSpec:
             f"- **実行モード**: `{'read_only' if self.read_only else 'implementation'}` / worktree=`{self.use_worktree}`",
             f"- **作成日時 (UTC)**: `{self.created_at}`",
         ]
+        if self.allow_mcp:
+            lines.append("- **外部MCPサーバー**: 利用可")
         if self.external_project_id:
             lines.append(f"- **外部プロジェクトID**: `{self.external_project_id}`")
         if self.external_task_id:

@@ -576,7 +576,13 @@ def main(argv: list[str] | None = None) -> int:
     p_uninstall.add_argument("--keep-runtime", action="store_true")
     p_uninstall.add_argument("--non-interactive", action="store_true")
 
-    sub.add_parser("serve", help="Run the Overtone MCP stdio server")
+    p_serve = sub.add_parser("serve", help="Run the Overtone MCP stdio server")
+    p_serve.add_argument(
+        "--profile",
+        choices=["full", "artifacts"],
+        default="full",
+        help="Tools to expose: every tool, or only the Artifact tools (default: full)",
+    )
     sub.add_parser("models", help="List configured models and verify subscription auth")
 
     args = parser.parse_args(argv)
@@ -612,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             from overtone.mcp_server import main as serve_main
 
-            serve_main()
+            serve_main(["--profile", args.profile])
             return 0
         if args.command == "models":
             return asyncio.run(_cmd_models(args.config))
