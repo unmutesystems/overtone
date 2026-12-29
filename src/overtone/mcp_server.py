@@ -172,7 +172,7 @@ def create_mcp_server(
         instructions = _FULL_INSTRUCTIONS if profile == "full" else _ARTIFACTS_INSTRUCTIONS
     mcp = MCPServer(
         name="overtone",
-        title="Overtone Multi-Model Coding Agent Dispatcher",
+        title="Overtone Artifacts" if profile == "artifacts" else "Overtone Multi-Model Coding Agent Dispatcher",
         instructions=instructions,
         lifespan=lifespan,
     )

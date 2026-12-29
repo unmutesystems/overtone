@@ -180,7 +180,7 @@ def test_claude_and_codex_lifecycle(tmp_path: Path) -> None:
     assert entry == {
         "command": "/opt/overtone",
         "args": expected_args,
-        "env_vars": ["OVERTONE_TERMINAL_ID"],
+        "env_vars": ["OVERTONE_TERMINAL_ID", "OVERTONE_SUBAGENT"],
         "env": {"OVERTONE_CONFIG": str(paths.config_file)},
     }
     for skill_dir in (paths.claude_skill_dir, paths.codex_skill_dir):

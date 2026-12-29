@@ -30,8 +30,9 @@ SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone"
 # Claude Code and Codex CLI get the artifacts-only skill (installed as skills/overtone).
 ARTIFACTS_SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone-artifacts"
 ARTIFACTS_MCP_ARGS = ["serve", "--profile", "artifacts"]
-# Codex does not forward the parent environment to MCP servers; artifacts need this to link to a terminal.
-CODEX_FORWARDED_ENV_VARS = ["OVERTONE_TERMINAL_ID"]
+# Codex does not forward the parent environment to MCP servers; artifacts need OVERTONE_TERMINAL_ID
+# to link to a terminal, and OVERTONE_SUBAGENT keeps the server-side recursion guard active.
+CODEX_FORWARDED_ENV_VARS = ["OVERTONE_TERMINAL_ID", "OVERTONE_SUBAGENT"]
 AGENT_LABELS = {"claude_code": "Claude Code", "codex_cli": "Codex CLI"}
 MANIFEST_SCHEMA_VERSION = 1
 
