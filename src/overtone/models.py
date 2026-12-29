@@ -95,7 +95,7 @@ class TaskSpec:
     timeout_seconds: int = 1800
     max_retries: int = 1
     parent_agent_id: str = "neon"
-    # Set only when parent_agent_id was generated as '{project}@{branch}[#{session}]'.
+    # Set only when parent_agent_id was generated: '{project}#{session}', or '{project}@{branch}' without a session.
     orchestrator_branch: str | None = None
     orchestrator_session_id: str | None = None
     external_project_id: str | None = None

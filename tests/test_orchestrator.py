@@ -56,7 +56,7 @@ async def test_parent_agent_id_resolution_and_inheritance(
 
     assert await submit() == "repo-alpha@main"
     assert await submit(parent_agent_id="") == "repo-alpha@main"
-    assert await submit(parent_agent_id="neon", orchestrator_session_id="abc123") == "repo-alpha@main#abc123"
+    assert await submit(parent_agent_id="neon", orchestrator_session_id="abc123") == "repo-alpha#abc123"
     assert await submit(parent_agent_id="reviewer", orchestrator_session_id="abc123") == "reviewer"
 
     plain = tmp_path / "plain"
@@ -68,7 +68,7 @@ async def test_parent_agent_id_resolution_and_inheritance(
         await dispatcher.send_instruction(task_id="root", instruction="too early")
     dispatcher.store.update_task("root", status=TaskStatus.COMPLETED)
     follow = await dispatcher.send_instruction(task_id="root", instruction="more")
-    assert follow["parent_agent_id"] == "repo-alpha@main#s1"
+    assert follow["parent_agent_id"] == "repo-alpha#s1"
     spec = dispatcher.store.get_task(follow["task_id"])["spec"]
     assert (spec["orchestrator_branch"], spec["orchestrator_session_id"]) == ("main", "s1")
 
@@ -105,16 +105,16 @@ async def test_mcp_session_ids(
     a1, a2, b = await submit(first), await submit(first), await submit(second)
     assert a1 == a2 != b
     prefix, session = a1.split("#")
-    assert prefix == "repo-alpha@main"
+    assert prefix == "repo-alpha"
     assert len(session) == 6 and int(session, 16) >= 0
 
     # An explicit per-call ID wins and is sanitized; an unusable one falls back to the server's.
-    assert await submit(first, orchestrator_session_id="1234abcd") == "repo-alpha@main#1234abcd"
-    assert await submit(first, orchestrator_session_id=" a/b#c ") == "repo-alpha@main#a-b-c"
+    assert await submit(first, orchestrator_session_id="1234abcd") == "repo-alpha#1234abcd"
+    assert await submit(first, orchestrator_session_id=" a/b#c ") == "repo-alpha#a-b-c"
     assert await submit(first, orchestrator_session_id="#/") == a1
 
     monkeypatch.setenv("OVERTONE_SESSION_ID", "agy-42")
-    assert await submit(server()) == "repo-alpha@main#agy-42"
+    assert await submit(server()) == "repo-alpha#agy-42"
 
 
 def test_graph_splits_legacy_neon_and_derives_status(tmp_path: Path) -> None:
@@ -171,7 +171,7 @@ async def test_archive_api_and_auto_reactivation(dispatcher: AgentDispatcher, sa
         )
 
     await submit("t1")
-    node_id = "orch:repo-alpha@feature/x#1#s1"
+    node_id = "orch:repo-alpha#s1"
 
     def node() -> dict[str, Any]:
         return _orchestrators(store)[node_id]
@@ -226,3 +226,103 @@ def test_archive_legacy_neon_is_per_project(dispatcher: AgentDispatcher) -> None
     assert nodes["orch:neon:SampleProject"]["lifecycle"] == "ended"
     _store_task(store, "o2", "overtone", TaskStatus.QUEUED, parent_task_id="o1")
     assert _orchestrators(store)["orch:neon:overtone"]["lifecycle"] == "live"
+
+
+async def test_session_stays_one_orchestrator_across_branches(
+    dispatcher: AgentDispatcher, sample_git_repo: Path
+) -> None:
+    git(sample_git_repo, "branch", "feature/a")
+    git(sample_git_repo, "branch", "feature/x#1")
+
+    async def submit(**kwargs: Any) -> str:
+        result = await dispatcher.submit_task(
+            purpose="p",
+            repo_path=str(sample_git_repo),
+            model="claude-sonnet-5-6",
+            use_worktree=False,
+            orchestrator_session_id="s1",
+            **kwargs,
+        )
+        return result["parent_agent_id"]
+
+    ids = [await submit(base_ref=ref) for ref in ("feature/a", "feature/x#1", "HEAD")]
+    git(sample_git_repo, "checkout", "feature/a")
+    ids.append(await submit())
+    assert ids == ["repo-alpha#s1"] * 4
+
+    (node,) = _orchestrators(dispatcher.store).values()
+    assert (node["id"], node["label"], node["agent_count"]) == ("orch:repo-alpha#s1", "repo-alpha#s1", 4)
+    assert (node["branch_name"], node["branches"]) == ("feature/a", ["feature/a", "main", "feature/x#1"])
+    assert (node["session_id"], node["model"]) == ("s1", "gemini-4-neon")
+
+
+def _store_legacy(store: DispatcherStore, task_id: str, branch: str, minute: int, **spec: Any) -> None:
+    _store_task(
+        store,
+        task_id,
+        "overtone",
+        parent_agent_id=f"overtone@{branch}#s1",
+        orchestrator_branch=branch,
+        orchestrator_session_id="s1",
+        created_at=f"2026-01-01T00:{minute:02d}:00+00:00",
+        **spec,
+    )
+
+
+def test_legacy_per_branch_rows_merge(dispatcher: AgentDispatcher) -> None:
+    store = dispatcher.store
+    _store_legacy(store, "l1", "main", 1)
+    _store_legacy(store, "l2", "feature/x#1", 2)
+    _store_legacy(store, "l3", "user@topic#s1", 3)
+    _store_legacy(store, "l4", "main", 4)
+    _store_task(
+        store,
+        "n1",
+        "overtone",
+        parent_agent_id="overtone#s1",
+        orchestrator_branch="feature/new",
+        orchestrator_session_id="s1",
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    # A custom ID stays as is, even if it looks generated, and a follow-up filed under it lends no branch.
+    _store_task(store, "c1", "overtone", parent_agent_id="overtone@main#s1x")
+    _store_task(store, "c2", "overtone", parent_agent_id="reviewer")
+    _store_legacy(store, "c3", "other", 5, parent_task_id="c2")
+
+    orch = _orchestrators(store)
+    assert set(orch) == {"orch:overtone#s1", "orch:overtone@main#s1x", "orch:reviewer"}
+    merged = orch["orch:overtone#s1"]
+    assert (merged["label"], merged["project"], merged["agent_count"]) == ("overtone#s1", "overtone", 5)
+    assert merged["branches"] == ["main", "user@topic#s1", "feature/x#1", "feature/new"]
+    assert merged["branch_name"] == "main"
+    custom = orch["orch:reviewer"]
+    assert (custom["branch_name"], custom["branches"], custom["model"]) == (None, [], "")
+    sources = {e["target"]: e["source"] for e in store.get_orchestration_graph()["edges"]}
+    assert {sources[t] for t in ("l1", "l2", "l3", "l4", "n1")} == {"orch:overtone#s1"}
+
+
+def test_legacy_rows_archive_and_reactivate(dispatcher: AgentDispatcher) -> None:
+    store = dispatcher.store
+    node_id = "orch:overtone#s1"
+    _store_legacy(store, "l1", "main", 1)
+    _store_legacy(store, "l2", "feature/x#1", 2)
+
+    def node() -> dict[str, Any]:
+        return _orchestrators(store)[node_id]
+
+    assert dispatcher.archive_orchestrator("overtone#s1")["orchestrator_id"] == node_id
+    assert node()["lifecycle"] == "archived"
+    assert store.unarchive_orchestrator(node_id)["archived_at"] is None
+    assert node()["lifecycle"] == "ended"
+
+    # An archive row left under a per-branch ID is cleared along with the merged one.
+    with store._lock:
+        store._conn.execute(
+            "INSERT INTO orchestrators VALUES ('orch:overtone@main#s1', '2026-01-01', '2026-01-01')"
+        )
+        store._conn.commit()
+    dispatcher.archive_orchestrator(node_id)
+    store.reactivate_orchestrators("l1")
+    assert node()["archived_at"] is None
+    rows = store._conn.execute("SELECT archived_at FROM orchestrators").fetchall()
+    assert [r["archived_at"] for r in rows] == [None, None]
