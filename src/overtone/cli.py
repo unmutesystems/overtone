@@ -37,6 +37,9 @@ def _paths_from_args(args: argparse.Namespace) -> OvertonePaths:
         config_dir=Path(args.config_dir).expanduser().resolve(),
         bin_dir=Path(args.bin_dir).expanduser().resolve(),
         gemini_config_dir=Path(args.gemini_config_dir).expanduser().resolve(),
+        claude_config_file=Path(args.claude_config_file).expanduser().resolve(),
+        claude_dir=Path(args.claude_dir).expanduser().resolve(),
+        codex_dir=Path(args.codex_dir).expanduser().resolve(),
     )
 
 
@@ -82,6 +85,18 @@ def _print_status_human(
     print(f"  MCP server  : overtone ({mcp_state}) -> {ag['mcp_config']}")
     print(f"  Global Rule : {'active' if ag['rule_active'] else 'inactive'} -> {ag['rule_path']}")
     print(f"  Global Skill: {'active' if ag['skill_active'] else 'inactive'} -> {ag['skill_path']}")
+    for key, label in (("claude_code", "Claude Code"), ("codex_cli", "Codex CLI")):
+        agent = status_data[key]
+        if not agent["managed"]:
+            hint = "run 'overtone install'" if agent["detected"] else "not detected"
+            print(f"{label} integration: not installed ({hint})")
+            continue
+        print(f"{label} integration:")
+        state = "disabled" if agent["mcp_disabled"] else ("enabled" if agent["mcp_registered"] else "missing")
+        print(f"  MCP server  : overtone ({state}) -> {agent['mcp_config']}")
+        print(f"  Skill       : {'active' if agent['skill_active'] else 'inactive'} -> {agent['skill_path']}")
+        if agent["error"]:
+            print(f"  ! {agent['error']}")
     print("Data & Worktrees:")
     print(
         f"  Tasks: {data['task_count']} (active: {data['active_task_count']}), "
@@ -132,8 +147,15 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print(f"  MCP config  : {res['mcp_config']} (server: overtone)")
         print(f"  Global Rule : {res['rule']} (always_on)")
         print(f"  Global Skill: {res['skill']}")
+        for key, label in (("claude_code", "Claude Code"), ("codex_cli", "Codex CLI")):
+            if res[key]:
+                print(f"  {label:<12}: {res[key]['mcp_config']} (server: overtone, artifacts), skill {res[key]['skill']}")
+            else:
+                print(f"  {label:<12}: not integrated")
         print(f"  User config : {res['config_file']}")
         print(f"  Manifest    : {res['manifest']}")
+        for warning in res["warnings"]:
+            print(f"  ! {warning}")
     return 0
 
 
@@ -483,6 +505,9 @@ def _add_path_args(p: argparse.ArgumentParser) -> None:
         default=str(Path.home() / ".gemini" / "config"),
         help="Antigravity global config directory",
     )
+    p.add_argument("--claude-config-file", default=str(Path.home() / ".claude.json"), help="Claude Code config file")
+    p.add_argument("--claude-dir", default=str(Path.home() / ".claude"), help="Claude Code directory (skills)")
+    p.add_argument("--codex-dir", default=str(Path.home() / ".codex"), help="Codex CLI directory (config.toml, skills)")
     p.add_argument("--json", action="store_true", help="Output JSON")
 
 

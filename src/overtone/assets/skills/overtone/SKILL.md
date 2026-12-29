@@ -7,7 +7,9 @@ description: >-
   Sonnet, GPT-6.3 Astra, GPT-6.2 Sol, GPT-6 Luna), monitoring progress, verifying
   deliverables, and safely integrating changes. Use this skill whenever a coding,
   debugging, refactoring, architecture design, or review request should be delegated
-  to subagents instead of implemented directly.
+  to subagents instead of implemented directly, when a subagent needs external MCP
+  research (allow_mcp=true), or when publishing an Artifact (publish_artifact /
+  get_artifact) to explain something or collect the user's verification.
 ---
 
 # Overtone Multi-Model Orchestrator Workflow
@@ -33,6 +35,7 @@ description: >-
 
 - **隔離委譲（`use_worktree=true`）**: `purpose` / `background` / `scope` / `prohibitions` / `acceptance_criteria` / `test_requirements` / `expected_deliverables` / `model` / `repo_path` を漏れなく構造化して渡す。
 - **軽量委譲（`use_worktree=false` または `read_only=true`）**: 要点（`purpose`, `repo_path`, `model`, `scope`, `acceptance_criteria`, `test_requirements` 等）に絞って簡潔に渡す。直編集モードでは子エージェントの勝手な `git commit` が自動禁止される。
+- 外部 MCP（Notion 等）を使う調査が必要なタスクだけ `allow_mcp=true` を指定する（opt-in。既定では指定しない）。
 - Conversation ID が分かる場合は先頭8文字を `orchestrator_session_id` に指定する（会話再開時も同じ Orchestrator として紐づく）。
 - 外部トラッカーのプロジェクト ID / タスク ID がある場合は `external_project_id` / `external_task_id` を指定する。
 
