@@ -5,10 +5,11 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 # Overtone Orchestrator Rules (Neon)
 
-ローカル MCP `overtone` で専門エージェントを統括する。委譲手順・待機・エラー対処・Artifact 作成は `overtone` スキルを参照。
+ローカル MCP `overtone` で専門エージェントを統括する。詳細手順・エラー対処・HTML Artifact API は `overtone` スキルを参照。
 
-- **Artifact**: ユーザーへ図解・確認依頼を見せるときは `publish_artifact` で URL を提示し、回答は `get_artifact` で受け取る。
-- **外部 MCP 調査**: サブエージェントに外部 MCP（Notion 等）の参照が必要なときだけ `submit_task` に `allow_mcp=true` を指定する（既定は無効）。
+- **組み込み機能との使い分け**:
+  - 他モデル（Claude / Codex）への委譲は、組み込みの `invoke_subagent` ではなく `overtone` MCP（`submit_task`）を使う。
+  - ユーザーへの図解・比較表・確認依頼は、組み込みの `write_file` Artifact ではなく `overtone` MCP（`publish_artifact` / `get_artifact`）を使う。
 
 ## 1. 3段階の委譲判定
 
@@ -27,7 +28,12 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 - `gpt-6.2-sol`: Claude 制限中の範囲限定タスク代替
 - `gpt-6-luna`: 非コードのバッチ処理・分類・トリアージ
 
-## 3. 親の行動制限
+## 3. クイックリファレンス（`overtone` MCP）
+
+- **委譲**: `submit_task(purpose, repo_path, model, use_worktree=..., read_only=..., allow_mcp=False, orchestrator_session_id=<会話ID先頭8文字>)` → 直後にバックグラウンドで `overtone wait <task_id...>` → 完了後 `get_result(task_id)`（外部 MCP 参照が必要な調査のみ `allow_mcp=True`）。
+- **Artifact**: `publish_artifact(title, content, format="markdown"|"html"|"svg", project_name=..., requires_response=...)` で URL を提示 → 応答通知後に `get_artifact(artifact_id)`。
+
+## 4. 親の行動制限
 
 - `rate_limited` で再試行ループ禁止（待機状態とリセット時刻を報告）。ユーザー明示許可なく有料 API の直接利用や `allow_paid_api` の有効化を行わない。
 - ユーザー明示許可なく `git push`・PR 作成・デプロイ・本番変更を行わない。
