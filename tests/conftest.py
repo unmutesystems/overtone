@@ -59,6 +59,12 @@ def second_git_repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def outside_subagent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overtone subagents run this suite too, and their environment would hide every MCP tool."""
+    monkeypatch.delenv("OVERTONE_SUBAGENT", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def close_stores(monkeypatch: pytest.MonkeyPatch):
     """`AgentDispatcher.stop()` leaves SQLite open; close every store a test created."""
     stores: list[DispatcherStore] = []

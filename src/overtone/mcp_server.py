@@ -7,22 +7,60 @@ embedded AgentDispatcher on the exact same SQLite store if the daemon is not run
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import re
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import quote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from overtone.config import DispatcherConfig, load_config
 from overtone.dispatcher import AgentDispatcher
 
 logger = logging.getLogger("overtone.mcp")
+
+
+PROFILES = ("full", "artifacts")
+_ARTIFACT_TOOLS = frozenset({"publish_artifact", "get_artifact", "list_artifacts"})
+
+_FULL_INSTRUCTIONS = (
+    "Overtone asynchronous local dispatcher for delegating design, implementation, review, and testing "
+    "tasks to claude-fable-5-2 / claude-opus-5-6 / claude-sonnet-5-6 via claude.ai subscription auth (primary for "
+    "long-running and core work) and to Codex via ChatGPT subscription auth: gpt-6.3-astra (frontend UI, "
+    "second opinion), gpt-6.2-sol (bounded backup while Claude is rate-limited), gpt-6-luna (non-code "
+    "batch/classification/triage). Always pass the official model ID. "
+    "Paid API use is never allowed without explicit user approval. Supports both lightweight "
+    "direct/read-only execution (use_worktree=false, no merge overhead) and isolated Git worktree "
+    "execution (use_worktree=true) for parallel, large, or high-risk work. "
+    "Subagents have no external MCP servers by default; pass allow_mcp=True to submit_task when the task needs "
+    "them (e.g. research in Notion).\n\n"
+    "Artifacts: use publish_artifact to show the user an explanation, diagram, or verification form in the "
+    "Overtone GUI and give them the returned url. Read their answers and attachments with get_artifact, and "
+    "find earlier artifacts with list_artifacts."
+)
+_ARTIFACTS_INSTRUCTIONS = (
+    "Overtone Artifacts: show the user explanations, diagrams, and verification forms in the Overtone GUI.\n"
+    "1. Call publish_artifact (markdown, html, or svg) and give the user the returned url. Set "
+    "requires_response=True when you need an answer.\n"
+    "2. When you run in an Overtone terminal, the artifact is linked to it, and the user's feedback arrives there "
+    "as a message starting with 'Artifact response received for <artifact_id>'. End your turn and wait for it "
+    "instead of polling.\n"
+    "3. Call get_artifact with that artifact_id to read the full response, including attachments (open each "
+    "local_path), then proceed.\n"
+    "Use list_artifacts to find earlier artifacts or those still awaiting a response (pending_only=True)."
+)
+_SUBAGENT_INSTRUCTIONS = "Overtone tools are not available inside an Overtone subagent. Do the work yourself."
+
+
+def _is_subagent() -> bool:
+    return os.environ.get("OVERTONE_SUBAGENT", "").strip().lower() in ("1", "true", "yes")
 
 
 def _configure_stderr_logging() -> None:
@@ -104,7 +142,15 @@ def create_mcp_server(
     dispatcher: AgentDispatcher | None = None,
     *,
     enable_daemon_proxy: bool = True,
+    profile: str = "full",
 ) -> tuple[MCPServer, AgentDispatcher]:
+    """Build the server for a profile: 'full' has every tool, 'artifacts' only the Artifact tools.
+
+    Inside an Overtone subagent no tools are registered, so it can neither delegate again nor publish.
+    """
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown MCP profile '{profile}'. Available: {', '.join(PROFILES)}")
+    subagent = _is_subagent()
     cfg = config or load_config()
     disp = dispatcher or AgentDispatcher(cfg)
     base_url = cfg.server.local_base_url
@@ -112,29 +158,32 @@ def create_mcp_server(
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[dict[str, Any]]:
-        await disp.start()
+        # Only a server that can submit tasks may take over scheduling them.
+        if profile == "full" and not subagent:
+            await disp.start()
         try:
             yield {"dispatcher": disp}
         finally:
             await disp.stop()
 
+    if subagent:
+        instructions = _SUBAGENT_INSTRUCTIONS
+    else:
+        instructions = _FULL_INSTRUCTIONS if profile == "full" else _ARTIFACTS_INSTRUCTIONS
     mcp = MCPServer(
         name="overtone",
         title="Overtone Multi-Model Coding Agent Dispatcher",
-        instructions=(
-            "Overtone asynchronous local dispatcher for delegating design, implementation, review, and testing "
-            "tasks to claude-fable-5-2 / claude-opus-5-6 / claude-sonnet-5-6 via claude.ai subscription auth (primary for "
-            "long-running and core work) and to Codex via ChatGPT subscription auth: gpt-6.3-astra (frontend UI, "
-            "second opinion), gpt-6.2-sol (bounded backup while Claude is rate-limited), gpt-6-luna (non-code "
-            "batch/classification/triage). Always pass the official model ID. "
-            "Paid API use is never allowed without explicit user approval. Supports both lightweight "
-            "direct/read-only execution (use_worktree=false, no merge overhead) and isolated Git worktree "
-            "execution (use_worktree=true) for parallel, large, or high-risk work."
-        ),
+        instructions=instructions,
         lifespan=lifespan,
     )
 
-    @mcp.tool()
+    def tool(fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Register fn unless the profile or the subagent guard leaves it out."""
+        if not subagent and (profile == "full" or fn.__name__ in _ARTIFACT_TOOLS):
+            mcp.tool()(fn)
+        return fn
+
+    @tool
     async def submit_task(
         purpose: str,
         repo_path: str,
@@ -158,12 +207,16 @@ def create_mcp_server(
         external_task_id: str | None = None,
         human_effort_minutes: float | None = None,
         orchestrator_session_id: str | None = None,
+        allow_mcp: bool = False,
     ) -> dict[str, Any]:
         """Register a structured task specification and start asynchronous execution.
 
         Leave parent_agent_id at its default to get a per-session orchestrator ID
         ('{project}@{branch}#{session}'). Pass orchestrator_session_id (e.g. the first 8 characters
         of your Conversation ID) to keep conversations distinct and to resume under the same ID.
+
+        allow_mcp=True lets the subagent use the user's external MCP servers (e.g. Notion), including their
+        write tools, without asking. Overtone's own tools stay unavailable to it. Follow-ups inherit the setting.
         """
         payload = {
             "purpose": purpose,
@@ -189,20 +242,32 @@ def create_mcp_server(
             "human_effort_minutes": human_effort_minutes,
             "orchestrator_session_id": _sanitize_session_id(orchestrator_session_id or "") or session_id,
         }
+        if allow_mcp:
+            # Omitted when False so a daemon that predates the option still accepts the task. When True, such a
+            # daemon's error is raised rather than running the task without MCP.
+            payload["allow_mcp"] = True
         if enable_daemon_proxy:
             try:
-                proxied = await _daemon_request(base_url, "POST", "/api/tasks", json_body=payload)
+                try:
+                    proxied = await _daemon_request(base_url, "POST", "/api/tasks", json_body=payload)
+                except ValueError as exc:
+                    if "orchestrator_session_id" not in str(exc):
+                        raise
+                    # A daemon started before this field existed rejects it; submit without.
+                    legacy = {k: v for k, v in payload.items() if k != "orchestrator_session_id"}
+                    proxied = await _daemon_request(base_url, "POST", "/api/tasks", json_body=legacy)
             except ValueError as exc:
-                if "orchestrator_session_id" not in str(exc):
+                if "unexpected keyword argument 'allow_mcp'" not in str(exc):
                     raise
-                # A daemon started before this field existed rejects it; submit without.
-                legacy = {k: v for k, v in payload.items() if k != "orchestrator_session_id"}
-                proxied = await _daemon_request(base_url, "POST", "/api/tasks", json_body=legacy)
+                # Only a ToolError's message reaches the client.
+                raise ToolError(
+                    f"The running Overtone daemon predates allow_mcp; restart it and submit again. ({exc})"
+                ) from exc
             if proxied is not None:
                 return proxied
         return await disp.submit_task(**payload)
 
-    @mcp.tool()
+    @tool
     async def list_tasks(
         status: str | None = None,
         model: str | None = None,
@@ -222,7 +287,7 @@ def create_mcp_server(
         )
         return {"count": len(tasks), "tasks": tasks}
 
-    @mcp.tool()
+    @tool
     async def get_task_status(task_id: str) -> dict[str, Any]:
         """Get detailed status, worktree/branch info, retry count, and passive telemetry summary for a task."""
         detail = disp.get_task_status(task_id)
@@ -253,12 +318,12 @@ def create_mcp_server(
             ],
         }
 
-    @mcp.tool()
+    @tool
     async def get_result(task_id: str) -> dict[str, Any]:
         """Retrieve the structured deliverable (summary, changed files, commits, tests, concerns, usage)."""
         return disp.get_result(task_id)
 
-    @mcp.tool()
+    @tool
     async def send_instruction(
         task_id: str,
         instruction: str,
@@ -284,7 +349,7 @@ def create_mcp_server(
                 return proxied
         return await disp.send_instruction(task_id=task_id, **body)
 
-    @mcp.tool()
+    @tool
     async def cancel_task(task_id: str) -> dict[str, Any]:
         """Cancel a queued, waiting, rate-limited, or running task cleanly."""
         if enable_daemon_proxy:
@@ -293,7 +358,7 @@ def create_mcp_server(
                 return proxied
         return await disp.cancel_task(task_id)
 
-    @mcp.tool()
+    @tool
     async def retry_task(task_id: str, force: bool = False) -> dict[str, Any]:
         """Retry a failed/timed-out/cancelled task. Refuses usage-limit tasks unless force=True."""
         if enable_daemon_proxy:
@@ -304,7 +369,7 @@ def create_mcp_server(
                 return proxied
         return await disp.retry_task(task_id, force=force)
 
-    @mcp.tool()
+    @tool
     async def resume_task(task_id: str) -> dict[str, Any]:
         """Resume a rate-limited task back to the queue without switching billing mode."""
         if enable_daemon_proxy:
@@ -313,17 +378,17 @@ def create_mcp_server(
                 return proxied
         return await disp.resume_task(task_id)
 
-    @mcp.tool()
+    @tool
     async def get_usage(include_live_auth: bool = True) -> dict[str, Any]:
         """Get aggregated usage/cost records, Antigravity quota, and subscription auth status."""
         return await disp.get_usage(include_live_auth=include_live_auth)
 
-    @mcp.tool()
+    @tool
     async def list_models(check_auth: bool = True) -> dict[str, Any]:
         """List configured models, roles, enabled status, billing mode, and live auth verification."""
         return await disp.list_models(check_auth=check_auth)
 
-    @mcp.tool()
+    @tool
     async def publish_artifact(
         title: str,
         content: str,
@@ -376,7 +441,7 @@ def create_mcp_server(
             artifact = disp.publish_artifact(**payload)
         return {k: artifact[k] for k in ("artifact_id", "url", "local_url", "status")}
 
-    @mcp.tool()
+    @tool
     async def get_artifact(artifact_id: str, include_content: bool = True) -> dict[str, Any]:
         """Get an artifact and all user responses (OK/NG/comment, and the raw JSON `payload` of custom forms).
 
@@ -394,7 +459,7 @@ def create_mcp_server(
             artifact["content_truncated"] = len(content) > MAX_MCP_CONTENT_CHARS
         return artifact
 
-    @mcp.tool()
+    @tool
     async def list_artifacts(
         project: str | None = None,
         pending_only: bool = False,
@@ -433,9 +498,12 @@ def create_mcp_server(
     return mcp, disp
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Run the Overtone MCP stdio server")
+    parser.add_argument("--profile", choices=PROFILES, default="full", help="Tools to expose (default: full)")
+    args = parser.parse_args(argv)
     _configure_stderr_logging()
-    mcp, _ = create_mcp_server()
+    mcp, _ = create_mcp_server(profile=args.profile)
     mcp.run(transport="stdio")
 
 
