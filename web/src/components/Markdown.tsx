@@ -2,15 +2,15 @@
  * Zero-dependency Markdown subset rendered to React elements. Input is never parsed as HTML,
  * so raw tags show up as text and only the URL schemes below become links or images.
  */
-import { destination, pathLinks } from "./pathLinks";
+import { destination, isImagePath, pathLinks, withoutLineSuffix } from "./pathLinks";
 import { CopyButton } from "./shared";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 const SAFE_LINK = /^(https?:\/\/|mailto:|#|\/(?![/\\]))/i;
 const SAFE_IMAGE = /^(data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]|\/api\/artifacts\/)/i;
 
 const INLINE =
-  /(`+)([\s\S]*?[^`])\1(?!`)|!\[([^\]]*)\]\(([^()\s]+)\)|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\*\*([\s\S]+?)\*\*|~~([\s\S]+?)~~|\*([^*\s](?:[^*]*[^*\s])?)\*|(https?:\/\/[^\s<>()"'\u3001\u3002\uff09\u300d]+)/;
+  /(`+)([\s\S]*?[^`])\1(?!`)|!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\*\*([\s\S]+?)\*\*|~~([\s\S]+?)~~|\*([^*\s](?:[^*]*[^*\s])?)\*|(https?:\/\/[^\s<>()"'\u3001\u3002\uff09\u300d]+)/;
 
 type OpenFile = (path: string) => void;
 type OpenArtifact = (artifactId: string) => void;
@@ -36,10 +36,34 @@ function fileButton(path: string, label: ReactNode, open: OpenFile, key: number)
   return <button type="button" className="md-file" key={key} title={path} onClick={() => open(path)}>{label}</button>;
 }
 
-function fileText(text: string, open: OpenFile, code = false): ReactNode {
+type ResolveImageUrl = (path: string) => string;
+type CollectImage = (path: string, alt?: string, fallback?: string) => ReactNode;
+
+function LocalImage({ src, path, alt, fallback, open }: {
+  src: string;
+  path: string;
+  alt?: string;
+  fallback?: string;
+  open: OpenFile;
+}) {
+  // Keep the same img through load so even uncached files are fetched only once.
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
+  if (status === "failed") return fallback ?? null;
+  return (
+    <>
+      {status === "loading" && fallback}
+      <button type="button" hidden={status !== "ready"} className="md-image" title={path} onClick={() => open(path)}>
+        <img src={src} alt={alt || path} onLoad={() => setStatus("ready")} onError={() => setStatus("failed")} />
+      </button>
+    </>
+  );
+}
+
+function fileText(text: string, open: OpenFile, collect?: CollectImage, code = false): ReactNode {
   const parts: ReactNode[] = [];
   let end = 0;
   for (const { start, path, target } of pathLinks(text, code)) {
+    collect?.(target);
     parts.push(text.slice(end, start), fileButton(target, path, open, start));
     end = start + path.length;
   }
@@ -72,27 +96,32 @@ function link(href: string, children: ReactNode, key: number, openArtifact?: Ope
   );
 }
 
-function inline(text: string, open?: OpenFile, openArtifact?: OpenArtifact): ReactNode[] {
-  const plain = (value: string) => open ? fileText(value, open) : value;
+function inline(text: string, open?: OpenFile, openArtifact?: OpenArtifact, collect?: CollectImage): ReactNode[] {
+  const plain = (value: string) => open ? fileText(value, open, collect) : value;
   const out: ReactNode[] = [];
   let rest = text;
   let key = 0;
   for (let m = INLINE.exec(rest); m; m = INLINE.exec(rest)) {
     if (m.index) out.push(plain(rest.slice(0, m.index)));
-    if (m[1]) out.push(<code key={key}>{open ? fileText(m[2], open, true) : m[2]}</code>);
-    else if (m[4]) out.push(SAFE_IMAGE.test(m[4]) ? <img key={key} src={m[4]} alt={m[3]} /> : m[0]);
-    else if (m[6]) {
+    if (m[1]) out.push(<code key={key}>{open ? fileText(m[2], open, collect, true) : m[2]}</code>);
+    else if (m[4]) {
+      out.push(SAFE_IMAGE.test(m[4])
+        ? <img key={key} src={m[4]} alt={m[3]} />
+        : collect?.(destination(m[4]), m[3], m[0]) ?? m[0]);
+    } else if (m[6]) {
       const href = m[6];
       const artifactId = openArtifact ? parseArtifactId(href) : null;
       const local = !artifactId && (/^file:\/\/\//i.test(href) || !/^(?:[a-z][\w+.-]*:(?!\d+(?:-\d+)?$)|[#?]|\/\/|\/api\/)/i.test(href));
-      out.push(
-        open && local
-          ? fileButton(destination(href), inline(m[5]), open, key)
-          : link(href, inline(m[5]), key, openArtifact)
-      );
-    } else if (m[7]) out.push(<strong key={key}>{inline(m[7], open, openArtifact)}</strong>);
-    else if (m[8]) out.push(<del key={key}>{inline(m[8], open, openArtifact)}</del>);
-    else if (m[9]) out.push(<em key={key}>{inline(m[9], open, openArtifact)}</em>);
+      if (open && local) {
+        const target = destination(href);
+        collect?.(target);
+        out.push(fileButton(target, inline(m[5]), open, key));
+      } else {
+        out.push(link(href, inline(m[5]), key, openArtifact));
+      }
+    } else if (m[7]) out.push(<strong key={key}>{inline(m[7], open, openArtifact, collect)}</strong>);
+    else if (m[8]) out.push(<del key={key}>{inline(m[8], open, openArtifact, collect)}</del>);
+    else if (m[9]) out.push(<em key={key}>{inline(m[9], open, openArtifact, collect)}</em>);
     else out.push(link(m[10], m[10], key, openArtifact));
     key += 1;
     rest = rest.slice(m.index + m[0].length);
@@ -181,13 +210,31 @@ const startsBlock = (lines: string[], i: number) =>
 interface RenderCtx {
   taskCursor: number;
   onOpenFile?: OpenFile;
+  resolveImageUrl?: ResolveImageUrl;
   onOpenArtifact?: OpenArtifact;
   checked?: Record<number, boolean>;
   onToggleTask?: (index: number, nextChecked: boolean) => void;
 }
 
 function blocks(lines: string[], ctx: RenderCtx, depth = 0): ReactNode[] {
-  const renderInline = (text: string) => inline(text, ctx.onOpenFile, ctx.onOpenArtifact);
+  const renderInline = (text: string) => {
+    const { onOpenFile, resolveImageUrl, onOpenArtifact } = ctx;
+    if (!onOpenFile || !resolveImageUrl) return inline(text, onOpenFile, onOpenArtifact);
+
+    // Explicit image syntax takes precedence over previews appended below the block.
+    const previews = new Map<string, ReactNode>();
+    const collect: CollectImage = (target, alt, fallback) => {
+      if (!isImagePath(target)) return;
+      const path = withoutLineSuffix(target);
+      const src = resolveImageUrl(path);
+      if (previews.get(src) === null) return fallback;
+      const image = <LocalImage key={src} src={src} path={path} alt={alt} fallback={fallback} open={onOpenFile} />;
+      previews.set(src, fallback ? null : image);
+      if (fallback) return image;
+    };
+    const content = inline(text, onOpenFile, onOpenArtifact, collect);
+    return [...content, ...previews.values()];
+  };
   const out: ReactNode[] = [];
   let i = 0;
   while (i < lines.length) {
@@ -321,14 +368,16 @@ export function Markdown({
   checked,
   onToggleTask,
   onOpenFile,
+  resolveImageUrl,
   onOpenArtifact,
 }: {
   source: string;
   onOpenFile?: OpenFile;
+  resolveImageUrl?: ResolveImageUrl;
   onOpenArtifact?: OpenArtifact;
   checked?: Record<number, boolean>;
   onToggleTask?: (index: number, nextChecked: boolean) => void;
 }) {
-  const ctx: RenderCtx = { taskCursor: 0, checked, onToggleTask, onOpenFile, onOpenArtifact };
+  const ctx: RenderCtx = { taskCursor: 0, checked, onToggleTask, onOpenFile, resolveImageUrl, onOpenArtifact };
   return <div className="md">{blocks(source.replace(/\r\n?/g, "\n").split("\n"), ctx)}</div>;
 }

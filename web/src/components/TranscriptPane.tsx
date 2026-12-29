@@ -16,10 +16,12 @@ const MessageBody = memo(Markdown);
 
 function Message({
   message,
+  resolveImageUrl,
   open,
   openArtifact,
 }: {
   message: TranscriptMessage;
+  resolveImageUrl: (path: string) => string;
   open: (path: string) => void;
   openArtifact?: (artifactId: string) => void;
 }) {
@@ -34,10 +36,10 @@ function Message({
       {thinking && (
         <details>
           <summary>Thinking</summary>
-          <MessageBody onOpenFile={role === "assistant" ? open : undefined} onOpenArtifact={openArtifact} source={thinking} />
+          <MessageBody onOpenFile={open} resolveImageUrl={resolveImageUrl} onOpenArtifact={openArtifact} source={thinking} />
         </details>
       )}
-      {content && <MessageBody onOpenFile={role === "assistant" ? open : undefined} onOpenArtifact={openArtifact} source={content} />}
+      {content && <MessageBody onOpenFile={open} resolveImageUrl={resolveImageUrl} onOpenArtifact={openArtifact} source={content} />}
       {!!tools?.length && (
         <footer>{[...new Set(tools)].map(tool => <span key={tool}>{tool}</span>)}</footer>
       )}
@@ -69,6 +71,9 @@ export function TranscriptPane({ terminalId, lastOutputAt, active, onOpenArtifac
   const reading = active && !peek;
   const pendingFile = useRef<AbortController | null>(null);
   useEffect(() => () => pendingFile.current?.abort(), [terminalId, active]);
+
+  const resolveImageUrl = useCallback((path: string) =>
+    `/api/terminals/${encodeURIComponent(terminalId)}/file?path=${encodeURIComponent(path)}`, [terminalId]);
 
   const open = useCallback(async (path: string) => {
     pendingFile.current?.abort();
@@ -158,6 +163,16 @@ export function TranscriptPane({ terminalId, lastOutputAt, active, onOpenArtifac
     else if (saved?.element.isConnected) viewport.scrollTop += saved.element.getBoundingClientRect().top - saved.top;
   }, [data, following, active]);
 
+  // Images can change the log height between transcript polls.
+  useLayoutEffect(() => {
+    const viewport = body.current;
+    const log = viewport?.querySelector(".transcript-log");
+    if (!viewport || !log || !active || !following) return;
+    const observer = new ResizeObserver(() => { viewport.scrollTop = viewport.scrollHeight; });
+    observer.observe(log);
+    return () => observer.disconnect();
+  }, [active, following, switching, data?.conversation_id, !!data?.messages.length]);
+
   function select(id: string) {
     setConversationId(id);
     setLimit(PAGE_SIZE);
@@ -194,7 +209,7 @@ export function TranscriptPane({ terminalId, lastOutputAt, active, onOpenArtifac
                 setLimit(n => n + PAGE_SIZE);
               }}>Load earlier messages</button>
             )}
-            {data.messages.map(message => <Message open={open} openArtifact={onOpenArtifact} key={message.id} message={message} />)}
+            {data.messages.map(message => <Message resolveImageUrl={resolveImageUrl} open={open} openArtifact={onOpenArtifact} key={message.id} message={message} />)}
           </div>
         )}
       </div>
