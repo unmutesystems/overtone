@@ -12,6 +12,8 @@ import type {
   OrchestrationGraph,
   OrchestrationQuery,
   OverviewResponse,
+  UpdatesResponse,
+  UpgradeState,
   TerminalFile,
   TerminalPreset,
   TerminalSession,
@@ -63,6 +65,9 @@ export interface ControlResponse {
 }
 
 export const api = {
+  getUpdates: (refresh = false) =>
+    fetchJson<UpdatesResponse>(`/api/system/updates${refresh ? "?refresh=true" : ""}`),
+  startUpgrade: () => fetchJson<UpgradeState>("/api/system/upgrade", { method: "POST" }),
   /** `checkAuth=false` skips the `claude auth status` subprocess; the response then has no auth info. */
   getOverview: (checkAuth = true) =>
     fetchJson<OverviewResponse>(`/api/overview${checkAuth ? "" : "?check_auth=false"}`),

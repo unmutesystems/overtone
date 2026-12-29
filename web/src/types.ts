@@ -153,7 +153,42 @@ export interface ProviderAuth {
   account?: string | null;
 }
 
+export interface ReleaseEntry {
+  version: string;
+  tag: string;
+  published_at: string | null;
+  notes: string;
+  release_url: string | null;
+}
+
+export interface UpgradeState {
+  status: "idle" | "running" | "succeeded" | "failed";
+  target_version: string | null;
+  message: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface UpdatesSummary {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  checked_at: string | null;
+  release_url: string | null;
+  upgrading: boolean;
+}
+
+export interface UpdatesResponse extends UpdatesSummary {
+  latest: ReleaseEntry | null;
+  releases: ReleaseEntry[];
+  upgrade_state: UpgradeState;
+  enabled: boolean;
+  error: string | null;
+}
+
 export interface OverviewResponse {
+  version?: string;
+  updates?: UpdatesSummary;
   ui_build?: string | null;
   agents: {
     running: number;

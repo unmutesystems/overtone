@@ -1,3 +1,4 @@
+import { ReleaseNotesModal, useReleaseNotes, versionLabel } from "./components/ReleaseNotesModal";
 import { useTheme } from "./components/theme";
 import { useLoadError, ToastProvider, useStatusToast, useToast } from "./components/toast";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -119,12 +120,12 @@ function loadSeenIds(): Set<string> | null {
   return null;
 }
 
-function useArtifacts(view: Route["view"]) {
+function useArtifacts(view: Route["view"], upgrading: boolean) {
   const [revision, setRevision] = useState(0);
   const reload = useCallback(() => setRevision((r) => r + 1), []);
   const [items, setItems] = useState<ArtifactSummary[] | null>(null);
   const [error, setError, retry] = useLoadError();
-  useStatusToast(error && `Could not load artifacts: ${error}`);
+  useStatusToast(!upgrading && error && `Could not load artifacts: ${error}`);
   const [seenIds, setSeenIds] = useState(loadSeenIds);
 
   useEffect(() => {
@@ -391,9 +392,22 @@ function Dashboard() {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const reloadApp = useCallback(() => window.location.reload(), []);
   const updateAction = useMemo(() => ({ label: "Reload", onClick: reloadApp }), [reloadApp]);
-  const artifacts = useArtifacts(route.view);
-  useStatusToast(error && `Cannot connect to the Overtone API: ${error}${overview ? " (Showing the last available data)" : ""}`);
-  useStatusToast(updateAvailable && "A new version of Overtone is available.", "info", updateAction);
+  const releases = useReleaseNotes(overview?.ui_build);
+  const whatsNew = useMemo(() => ({ label: "What's new", onClick: releases.show }), [releases.show]);
+  const details = useMemo(() => ({ label: "Details", onClick: releases.show }), [releases.show]);
+  const summary = overview?.updates;
+  const updates = releases.data && (!summary || (releases.data.checked_at ?? "") > (summary.checked_at ?? ""))
+    ? releases.data : summary;
+  const version = overview?.version || updates?.current_version;
+  const available = updates?.update_available && updates.latest_version;
+  const busy = !!releases.status;
+  const artifacts = useArtifacts(route.view, busy);
+  useStatusToast(!busy && error && `Cannot connect to the Overtone API: ${error}${overview ? " (Showing the last available data)" : ""}`);
+  useStatusToast(!busy && updateAvailable && "A new version of Overtone is available.", "info", updateAction);
+  useStatusToast(!busy && !updateAvailable && !releases.error && !updates?.upgrading && !!available &&
+    `Overtone ${versionLabel(available)} is available.`, "info", whatsNew);
+  useStatusToast(!releases.open && releases.status, "info", releases.timedOut ? updateAction : details);
+  useStatusToast(!releases.open && releases.error, "error", details);
 
   const monitoring = ORCHESTRATION_TABS.some((tab) => tab.id === route.view);
   const primary = monitoring ? "orchestration" : route.view;
@@ -413,7 +427,7 @@ function Dashboard() {
   const { readyCount, errorCount } = terminals;
   const waitingQueue = useWaitingQueue(terminals, selectTerminal);
   const next = waitingQueue[0];
-  useStatusToast(terminals.error && `Could not load terminals: ${terminals.error}`);
+  useStatusToast(!busy && terminals.error && `Could not load terminals: ${terminals.error}`);
 
   const loadOverview = useCallback(async (checkAuth: boolean) => {
     const next = await api.getOverview(checkAuth);
@@ -518,6 +532,13 @@ function Dashboard() {
           <img src="/icon.svg?v=3" alt="" width="22" height="22" />
           Overtone
         </a>
+        {version && (
+          <button type="button" className="version-pill mono" aria-haspopup="dialog"
+            aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
+            title="Release Notes" onClick={releases.show}>
+            {versionLabel(version)}{available && <i aria-hidden="true" />}
+          </button>
+        )}
         <nav aria-label="Views">
           {VIEWS.map((v) => (
             <a
@@ -592,6 +613,7 @@ function Dashboard() {
           </button>
         </span>
       </header>
+      {releases.open && version && <ReleaseNotesModal releases={releases} version={version} />}
       <main>
         {terminalsOpened && (
           <ErrorBoundary>
