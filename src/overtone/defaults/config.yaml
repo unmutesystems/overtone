@@ -29,6 +29,13 @@ telemetry:
   collect_agy_usage: true
   agy_usage_cache_seconds: 60
 
+# Update checks: reads one static file from the GitHub Releases CDN (never the rate-limited GitHub API).
+# Nothing is installed until you confirm it in the GUI or run 'overtone upgrade'.
+updates:
+  enabled: true
+  manifest_url: "https://github.com/unmutesystems/overtone/releases/latest/download/latest.json"
+  check_interval_seconds: 21600
+
 # Billing & authentication safety policy
 billing:
   prefer_subscription: true

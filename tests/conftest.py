@@ -24,6 +24,7 @@ from overtone.config import (
     ModelConfig,
     ModelPricing,
     TelemetryConfig,
+    UpdatesConfig,
 )
 from overtone.dispatcher import AgentDispatcher
 from overtone.models import TERMINAL_STATUSES, TaskSpec, TaskStatus
@@ -172,6 +173,7 @@ def make_test_config(
             "claude-opus-5-6": ModelPricing(input=15.0, output=75.0, cache_read=1.5, cache_creation=18.75),
             "claude-fable-5-2": ModelPricing(input=15.0, output=75.0, cache_read=1.5, cache_creation=18.75),
         },
+        updates=UpdatesConfig(enabled=False),  # /api/overview would otherwise start a real download.
         claude_code=ClaudeCodeConfig(binary=claude_binary, graceful_shutdown_seconds=1),
         models=models,
     )

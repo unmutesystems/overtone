@@ -1,5 +1,5 @@
 """Overtone management CLI:
-install, enable, disable, start, stop, status, gui, agents, tasks, wait, usage, logs, models, resume, cleanup, serve, uninstall.
+install, enable, disable, start, stop, status, gui, agents, tasks, wait, usage, logs, models, resume, cleanup, upgrade, serve, uninstall.
 """
 
 from __future__ import annotations
@@ -8,8 +8,10 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import sys
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ from overtone.lifecycle import (
     uninstall_overtone,
 )
 from overtone.storage import DispatcherStore
+from overtone.updater import UpdateChecker, UpdateError, perform_upgrade, resolve_install_paths
 from overtone.waiter import format_outcome, wait_for_tasks
 
 
@@ -489,6 +492,63 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    def path_arg(name: str) -> Path | None:
+        value = getattr(args, name)
+        return Path(value).expanduser().resolve() if value else None
+
+    # Unlike for 'install', a path that is not given is the one recorded at install time.
+    names = ("config_dir", "bin_dir", "gemini_config_dir", "claude_config_file", "claude_dir", "codex_dir")
+    paths = resolve_install_paths(path_arg("install_dir"), **{name: path_arg(name) for name in names})
+    config_path = args.config
+    if not config_path and not os.environ.get("OVERTONE_CONFIG") and paths.config_file.exists():
+        config_path = str(paths.config_file)
+    cfg = load_config(config_path)
+    # 'updates.enabled' only controls automatic checks and the GUI; this is an explicit request.
+    updates = replace(cfg.updates, enabled=True, manifest_url=args.manifest_url or cfg.updates.manifest_url)
+    cfg = replace(cfg, updates=updates)
+
+    if args.check:
+        checker = UpdateChecker(cfg)
+        checker.refresh(force=True)
+        details = checker.details()
+        if args.json:
+            print(json.dumps(details, ensure_ascii=False, indent=2))
+        elif details["error"]:
+            print(f"overtone: {details['error']}", file=sys.stderr)
+        elif details["update_available"]:
+            print(f"Overtone v{details['latest_version']} is available (current: v{details['current_version']}).")
+            if details["release_url"]:
+                print(f"  {details['release_url']}")
+            if details["latest"]["notes"]:
+                print(f"\n{details['latest']['notes']}\n")
+            print("Run 'overtone upgrade' to install it.")
+        else:
+            print(f"Overtone v{details['current_version']} is up to date.")
+        return 1 if details["error"] else 0
+
+    try:
+        result = perform_upgrade(
+            cfg,
+            paths,
+            force=args.force,
+            restart=not args.no_restart,
+            from_daemon=args.from_daemon,
+            config_path=args.config,
+            log=lambda message: print(message, file=sys.stderr if args.json else sys.stdout, flush=True),
+        )
+    except UpdateError as exc:
+        if not args.json:
+            raise
+        print(json.dumps({"upgraded": False, "error": str(exc), "error_code": exc.code}, ensure_ascii=False, indent=2))
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif not result["upgraded"]:
+        print(result["message"])
+    return 0
+
+
 def _positive_seconds(value: str) -> float:
     seconds = float(value)
     if not math.isfinite(seconds) or seconds <= 0:
@@ -592,6 +652,27 @@ def main(argv: list[str] | None = None) -> int:
     p_cleanup.add_argument("--dry-run", action="store_true", help="Preview without deleting")
     p_cleanup.add_argument("--json", action="store_true", help="Output JSON")
 
+    p_upgrade = sub.add_parser("upgrade", help="Install the latest release (open terminals keep running)")
+    _add_path_args(p_upgrade)
+    p_upgrade.set_defaults(
+        install_dir=None,
+        config_dir=None,
+        bin_dir=None,
+        gemini_config_dir=None,
+        claude_config_file=None,
+        claude_dir=None,
+        codex_dir=None,
+    )
+    p_upgrade.add_argument("--check", action="store_true", help="Only show whether an update is available")
+    p_upgrade.add_argument(
+        "--force",
+        action="store_true",
+        help="Reinstall even if up to date, and restart even if that interrupts active tasks",
+    )
+    p_upgrade.add_argument("--manifest-url", metavar="URL", help="Release manifest to use instead of the configured one")
+    p_upgrade.add_argument("--no-restart", action="store_true", help="Do not restart a running daemon")
+    p_upgrade.add_argument("--from-daemon", action="store_true", help="Used by the GUI: report progress to the daemon")
+
     p_uninstall = sub.add_parser("uninstall", help="Safely remove ONLY Overtone-managed items using manifest")
     _add_path_args(p_uninstall)
     p_uninstall.add_argument("--keep-data", action="store_true")
@@ -638,6 +719,8 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_cmd_resume(args.config, args.task_id))
         if args.command == "cleanup":
             return _cmd_cleanup(args)
+        if args.command == "upgrade":
+            return _cmd_upgrade(args)
         if args.command == "uninstall":
             return _cmd_uninstall(args)
         if args.command == "serve":

@@ -49,6 +49,17 @@ class BillingPolicy:
     )
 
 
+DEFAULT_UPDATE_MANIFEST_URL = "https://github.com/unmutesystems/overtone/releases/latest/download/latest.json"
+
+
+@dataclass(frozen=True)
+class UpdatesConfig:
+    enabled: bool = True
+    # A static file on the GitHub Releases CDN: unlike api.github.com it has no 60 requests/hour limit.
+    manifest_url: str = DEFAULT_UPDATE_MANIFEST_URL
+    check_interval_seconds: int = 21600
+
+
 @dataclass(frozen=True)
 class ModelPricing:
     input: float = 0.0
@@ -121,6 +132,7 @@ class DispatcherConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     billing: BillingPolicy = field(default_factory=BillingPolicy)
+    updates: UpdatesConfig = field(default_factory=UpdatesConfig)
     pricing_reference: dict[str, ModelPricing] = field(default_factory=dict)
     claude_code: ClaudeCodeConfig = field(default_factory=ClaudeCodeConfig)
     codex_cli: CodexCliConfig = field(default_factory=CodexCliConfig)
@@ -300,6 +312,13 @@ def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
         subscription_fixed_monthly_usd=sub_fixed,
     )
 
+    upd_raw = raw.get("updates", {}) or {}
+    updates = UpdatesConfig(
+        enabled=bool(upd_raw.get("enabled", True)),
+        manifest_url=str(upd_raw.get("manifest_url") or DEFAULT_UPDATE_MANIFEST_URL),
+        check_interval_seconds=int(upd_raw.get("check_interval_seconds", 21600)),
+    )
+
     pricing_reference: dict[str, ModelPricing] = {}
     for mid, p_raw in (raw.get("pricing_reference_usd_per_mtok", {}) or {}).items():
         if isinstance(p_raw, dict):
@@ -374,6 +393,7 @@ def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
         server=server,
         telemetry=telemetry,
         billing=billing,
+        updates=updates,
         pricing_reference=pricing_reference,
         claude_code=claude_code,
         codex_cli=codex_cli,
