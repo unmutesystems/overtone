@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import uuid
 import warnings
 from datetime import datetime, timezone
@@ -78,6 +79,84 @@ _MIME_EXTENSIONS = {
 }
 # Raster types that may render inline. SVG is left out because it can run scripts.
 _IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+_UPLOAD_META_LOCK = threading.Lock()
+_UPLOAD_META_FILENAME = "uploads_meta.json"
+_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_upload_meta_value(value: str | None, limit: int = 160) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = _CTRL_WS_RE.sub(" ", value).strip()
+    if not cleaned:
+        return None
+    return cleaned[:limit]
+
+
+def _read_upload_meta(state_dir: Path) -> dict[str, dict[str, str | None]]:
+    meta_path = Path(state_dir) / _UPLOAD_META_FILENAME
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, str | None]] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, dict):
+            out[key] = {
+                "terminal_id": _clean_upload_meta_value(val.get("terminal_id"), 80),
+                "project_name": _clean_upload_meta_value(val.get("project_name"), 120),
+                "terminal_title": _clean_upload_meta_value(val.get("terminal_title"), 160),
+            }
+    return out
+
+
+def _write_upload_meta(state_dir: Path, data: dict[str, dict[str, str | None]]) -> None:
+    root = Path(state_dir)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    meta_path = root / _UPLOAD_META_FILENAME
+    tmp_path = root / f".{_UPLOAD_META_FILENAME}.{uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, meta_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _record_upload_meta(
+    state_dir: Path,
+    filename: str,
+    *,
+    terminal_id: str | None = None,
+    project_name: str | None = None,
+    terminal_title: str | None = None,
+) -> dict[str, str | None]:
+    entry = {
+        "terminal_id": _clean_upload_meta_value(terminal_id, 80),
+        "project_name": _clean_upload_meta_value(project_name, 120),
+        "terminal_title": _clean_upload_meta_value(terminal_title, 160),
+    }
+    if any(entry.values()):
+        with _UPLOAD_META_LOCK:
+            data = _read_upload_meta(state_dir)
+            data[filename] = entry
+            _write_upload_meta(state_dir, data)
+    return entry
+
+
+def _remove_upload_meta(state_dir: Path, filename: str) -> None:
+    with _UPLOAD_META_LOCK:
+        data = _read_upload_meta(state_dir)
+        if filename in data:
+            del data[filename]
+            _write_upload_meta(state_dir, data)
 
 
 def _open_upload_file(
@@ -110,6 +189,10 @@ def upload_file(
     filename: str | None,
     content_base64: str,
     mime_type: str | None = None,
+    *,
+    terminal_id: str | None = None,
+    project_name: str | None = None,
+    terminal_title: str | None = None,
 ) -> dict[str, Any]:
     """Save a base64 payload (optionally a data: URL) under state_dir/uploads/ and return its metadata."""
     if not isinstance(content_base64, str) or not content_base64:
@@ -129,7 +212,14 @@ def upload_file(
     path, fd = _open_upload_file(state_dir, filename, mime_type)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
-    return _upload_info(path, path.stat())
+    meta = _record_upload_meta(
+        state_dir,
+        path.name,
+        terminal_id=terminal_id,
+        project_name=project_name,
+        terminal_title=terminal_title,
+    )
+    return _upload_info(path, path.stat(), meta)
 
 
 async def upload_file_stream(
@@ -137,6 +227,10 @@ async def upload_file_stream(
     chunks: AsyncIterator[bytes],
     filename: str | None = None,
     mime_type: str | None = None,
+    *,
+    terminal_id: str | None = None,
+    project_name: str | None = None,
+    terminal_title: str | None = None,
 ) -> dict[str, Any]:
     """Stream raw bytes directly into state_dir/uploads/ without buffering the whole file in memory."""
     path, fd = _open_upload_file(state_dir, filename, mime_type)
@@ -152,7 +246,14 @@ async def upload_file_stream(
                 await asyncio.to_thread(fh.write, chunk)
         if total == 0:
             raise ValueError("INVALID_REQUEST: upload body must not be empty.")
-        return _upload_info(path, path.stat())
+        meta = _record_upload_meta(
+            state_dir,
+            path.name,
+            terminal_id=terminal_id,
+            project_name=project_name,
+            terminal_title=terminal_title,
+        )
+        return _upload_info(path, path.stat(), meta)
     except BaseException:
         try:
             path.unlink(missing_ok=True)
@@ -161,7 +262,11 @@ async def upload_file_stream(
         raise
 
 
-def _upload_info(path: Path, info: os.stat_result) -> dict[str, Any]:
+def _upload_info(
+    path: Path,
+    info: os.stat_result,
+    meta: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
     # The type follows the extension only, so that the upload, list and download responses always agree.
     suffix = path.suffix.lower()
     mime, encoding = mimetypes.guess_type(f"file{suffix}")
@@ -171,6 +276,7 @@ def _upload_info(path: Path, info: os.stat_result) -> dict[str, Any]:
         mime = "application/gzip" if encoding == "gzip" else None
     mime = mime or "application/octet-stream"
     prefixed = re.fullmatch(r"[0-9a-f]{12}-(.+)", path.name)
+    scope = meta or {}
     return {
         "filename": path.name,
         "display_name": prefixed.group(1) if prefixed else path.name,
@@ -180,6 +286,9 @@ def _upload_info(path: Path, info: os.stat_result) -> dict[str, Any]:
         "is_image": mime in _IMAGE_MIME_TYPES,
         "created_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
         "url": f"/api/terminals/uploads/{quote(path.name, safe='')}",
+        "terminal_id": scope.get("terminal_id"),
+        "project_name": scope.get("project_name"),
+        "terminal_title": scope.get("terminal_title"),
     }
 
 
@@ -203,15 +312,29 @@ def _stat_upload(path: Path) -> os.stat_result | None:
     return info if stat.S_ISREG(info.st_mode) else None
 
 
-def list_uploads(state_dir: Path) -> list[dict[str, Any]]:
-    """Metadata of every uploaded file, newest first."""
+def list_uploads(state_dir: Path, *, terminal_id: str | None = None) -> list[dict[str, Any]]:
+    """Metadata of uploaded files, newest first, optionally scoped to a single terminal/orchestrator."""
     try:
         paths = list((Path(state_dir) / "uploads").iterdir())
     except FileNotFoundError:
         return []
     found = [(path, info) for path in paths if _is_upload_name(path.name) and (info := _stat_upload(path))]
     found.sort(key=lambda item: (item[1].st_mtime_ns, item[0].name), reverse=True)
-    return [_upload_info(path, info) for path, info in found]
+    existing_names = {path.name for path, _ in found}
+    with _UPLOAD_META_LOCK:
+        meta_map = _read_upload_meta(state_dir)
+        stale = [k for k in meta_map if k not in existing_names]
+        if stale:
+            for k in stale:
+                del meta_map[k]
+            try:
+                _write_upload_meta(state_dir, meta_map)
+            except OSError:
+                pass
+    items = [_upload_info(path, info, meta_map.get(path.name)) for path, info in found]
+    if terminal_id:
+        items = [item for item in items if item.get("terminal_id") == terminal_id]
+    return items
 
 
 def resolve_upload(state_dir: Path, filename: str) -> Path:
@@ -239,6 +362,7 @@ def delete_upload(state_dir: Path, filename: str) -> dict[str, Any]:
         path.unlink()
     except FileNotFoundError:
         raise ValueError(f"UPLOAD_NOT_FOUND: no uploaded file named {filename!r}.") from None
+    _remove_upload_meta(state_dir, filename)
     return {"deleted": True, "filename": filename, "freed_bytes": size}
 
 

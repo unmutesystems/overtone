@@ -255,12 +255,30 @@ async def test_uploads_keep_bytes_and_names_and_guard_size(
                 "Content-Type": "application/octet-stream",
                 "X-Upload-Filename": "demo%20video.mp4",
                 "X-Upload-Mime-Type": "video/mp4",
+                "X-Upload-Terminal-Id": "term-orch-1",
+                "X-Upload-Project-Name": "overtone",
+                "X-Upload-Terminal-Title": "Focus%20Demo",
             },
         )
         assert streamed.status_code == 201
-        streamed_path = Path(streamed.json()["local_path"])
+        streamed_body = streamed.json()
+        streamed_path = Path(streamed_body["local_path"])
         assert streamed_path.parent == uploads and streamed_path.read_bytes() == data
         assert streamed_path.name.split("-", 1)[1] == "demo_video.mp4"
+        assert (
+            streamed_body["terminal_id"],
+            streamed_body["project_name"],
+            streamed_body["terminal_title"],
+        ) == ("term-orch-1", "overtone", "Focus Demo")
+
+        # Per-orchestrator filtering vs cross-orchestrator listing.
+        scoped = (await client.get("/api/terminals/uploads?terminal_id=term-orch-1")).json()
+        assert scoped["count"] == 1 and scoped["uploads"][0]["filename"] == streamed_body["filename"]
+        empty_scope = (await client.get("/api/terminals/uploads?terminal_id=term-orch-other")).json()
+        assert empty_scope == {"count": 0, "uploads": []}
+        all_listed = (await client.get("/api/terminals/uploads")).json()
+        assert all_listed["count"] > 1
+
         assert (
             await client.post("/api/terminals/uploads", content=b"", headers={"Content-Type": "application/octet-stream"})
         ).status_code == 400

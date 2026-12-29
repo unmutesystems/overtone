@@ -284,6 +284,7 @@ export function TerminalsView({
   const fresh = useRef(new Set<string>()).current;
   const main = useRef<HTMLDivElement>(null);
   const [uploadRevision, setUploadRevision] = useState(0);
+  const [uploadCounts, setUploadCounts] = useState<Record<string, number>>({});
   const [pinnedFile, setPinnedFile] = useState<{ terminalId: string; path: string; seq: number } | null>(null);
   const [pinnedArtifact, setPinnedArtifact] = useState<{ terminalId: string; artifactId: string; seq: number } | null>(null);
   const [panel, setPanel] = useState<Panel>(() => {
@@ -471,13 +472,34 @@ export function TerminalsView({
 
   const refreshUploads = useCallback(() => setUploadRevision((n) => n + 1), []);
 
-  const uploadFiles = useCallback(async (files: File[]) => {
+  useEffect(() => {
+    if (!active) return;
+    let stale = false;
+    api.getTerminalUploads().then(({ uploads }) => {
+      if (stale) return;
+      const counts: Record<string, number> = {};
+      for (const item of uploads) {
+        if (item.terminal_id) counts[item.terminal_id] = (counts[item.terminal_id] ?? 0) + 1;
+      }
+      setUploadCounts(counts);
+    }).catch(() => {});
+    return () => { stale = true; };
+  }, [active, uploadRevision, current]);
+
+  const uploadFiles = useCallback(async (files: File[], ownerId?: string | null) => {
+    const scopeId = ownerId ?? current;
+    const owner = scopeId ? sessions?.find((s) => s.terminal_id === scopeId) : undefined;
+    const meta = owner ? {
+      terminalId: owner.terminal_id,
+      projectName: owner.project_name || undefined,
+      terminalTitle: owner.conversation_title || owner.title || undefined,
+    } : undefined;
     const paths: string[] = [];
     const failures: string[] = [];
     // Upload one at a time to preserve order and stream directly to disk without a size cap.
     for (const file of files) {
       try {
-        const result = await api.uploadTerminalFile(file);
+        const result = await api.uploadTerminalFile(file, meta);
         paths.push(result.local_path);
         refreshUploads();
       } catch (e) {
@@ -485,7 +507,7 @@ export function TerminalsView({
       }
     }
     return { paths, failures };
-  }, [refreshUploads]);
+  }, [current, sessions, refreshUploads]);
 
   const insertPaths = useCallback((terminalId: string, paths: string[]) => {
     const handle = handles.current.get(terminalId);
@@ -502,14 +524,15 @@ export function TerminalsView({
       return;
     }
     setUploading((n) => n + 1);
-    const { paths, failures } = await uploadFiles(files);
+    const ownerId = terminalId === shellId ? current : terminalId;
+    const { paths, failures } = await uploadFiles(files, ownerId);
     setUploading((n) => n - 1);
     if (paths.length && !insertPaths(terminalId, paths)) {
       failures.push(`Terminal disconnected. Could not paste: ${paths.join(" ")}`);
     }
     if (failures.length) toast("error", failures.join(" / "));
     else toast("info", `Pasted ${paths.length} ${paths.length === 1 ? "path" : "paths"}`);
-  }, [insertPaths, uploadFiles, toast]);
+  }, [insertPaths, uploadFiles, toast, current, shellId]);
 
   useEffect(() => {
     if (!active || launching) return;
@@ -773,6 +796,9 @@ export function TerminalsView({
                   onClick={() => changePanel(attachmentsOpen ? "none" : "attachments")}>
                   <Icon name="attach" />
                   <span>Attachments</span>
+                  {(uploadCounts[currentSession.terminal_id] ?? 0) > 0 && (
+                    <b>{uploadCounts[currentSession.terminal_id]}</b>
+                  )}
                 </button>
                 <button type="button" className="btn btn-sm files-jump" aria-expanded={filesOpen}
                   title={filesOpen ? "Close Files" : "Open Files"} aria-label="Files"
@@ -849,7 +875,11 @@ export function TerminalsView({
             side="right" defaultWidth={420} min={280} max={900} />
         )}
         {attachmentsOpen && currentSession && (
-          <AttachmentsPane revision={uploadRevision} onRefresh={refreshUploads} onUpload={uploadFiles}
+          <AttachmentsPane
+            terminalId={currentSession.terminal_id}
+            revision={uploadRevision}
+            onRefresh={refreshUploads}
+            onUpload={(files) => uploadFiles(files, currentSession.terminal_id)}
             onInsert={currentSession.status === "running" ? (path) => {
               if (!insertPaths(currentSession.terminal_id, [path])) return false;
               if (narrow) changePanel("none");

@@ -742,18 +742,39 @@ def _remote_client_routes(cfg: DispatcherConfig, disp: AgentDispatcher) -> list[
 
     async def api_terminal_upload(request: Request) -> Response:
         if request.method != "POST":
-            items = list_uploads(cfg.state_dir)
+            terminal_id = request.query_params.get("terminal_id") or None
+            items = list_uploads(cfg.state_dir, terminal_id=terminal_id)
             return JSONResponse({"count": len(items), "uploads": items})
         content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
         if content_type == "application/octet-stream":
             raw_name = request.headers.get("x-upload-filename")
+            raw_proj = request.headers.get("x-upload-project-name")
+            raw_title = request.headers.get("x-upload-terminal-title")
             filename = unquote(raw_name) if raw_name else None
             mime_type = request.headers.get("x-upload-mime-type") or None
-            result = await upload_file_stream(cfg.state_dir, request.stream(), filename=filename, mime_type=mime_type)
+            terminal_id = request.headers.get("x-upload-terminal-id") or None
+            project_name = unquote(raw_proj) if raw_proj else None
+            terminal_title = unquote(raw_title) if raw_title else None
+            result = await upload_file_stream(
+                cfg.state_dir,
+                request.stream(),
+                filename=filename,
+                mime_type=mime_type,
+                terminal_id=terminal_id,
+                project_name=project_name,
+                terminal_title=terminal_title,
+            )
             return JSONResponse(result, status_code=201)
         body = await _read_json_object(request, enforce_limit=False)
         result = await asyncio.to_thread(
-            upload_file, cfg.state_dir, body.get("filename"), body.get("content_base64"), body.get("mime_type")
+            upload_file,
+            cfg.state_dir,
+            body.get("filename"),
+            body.get("content_base64"),
+            body.get("mime_type"),
+            terminal_id=body.get("terminal_id"),
+            project_name=body.get("project_name"),
+            terminal_title=body.get("terminal_title"),
         )
         return JSONResponse(result, status_code=201)
 

@@ -164,16 +164,24 @@ export const api = {
     }),
   deleteTerminal: (terminalId: string) =>
     fetchJson<TerminalSession>(`/api/terminals/${encodeURIComponent(terminalId)}`, { method: "DELETE" }),
-  getTerminalUploads: () =>
-    fetchJson<{ count: number; uploads: TerminalUploadItem[] }>("/api/terminals/uploads"),
+  getTerminalUploads: (terminalId?: string) => {
+    const query = terminalId ? `?terminal_id=${encodeURIComponent(terminalId)}` : "";
+    return fetchJson<{ count: number; uploads: TerminalUploadItem[] }>(`/api/terminals/uploads${query}`);
+  },
   deleteTerminalUpload: (filename: string) =>
     fetchJson<{ deleted: boolean; filename: string; freed_bytes: number }>(
       `/api/terminals/uploads/${encodeURIComponent(filename)}`, { method: "DELETE" }
     ),
-  uploadTerminalFile: (file: File) => {
+  uploadTerminalFile: (
+    file: File,
+    meta?: { terminalId?: string | null; projectName?: string | null; terminalTitle?: string | null }
+  ) => {
     const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
     if (file.name) headers["X-Upload-Filename"] = encodeURIComponent(file.name);
     if (file.type) headers["X-Upload-Mime-Type"] = file.type;
+    if (meta?.terminalId) headers["X-Upload-Terminal-Id"] = meta.terminalId;
+    if (meta?.projectName) headers["X-Upload-Project-Name"] = encodeURIComponent(meta.projectName);
+    if (meta?.terminalTitle) headers["X-Upload-Terminal-Title"] = encodeURIComponent(meta.terminalTitle);
     return fetchJson<TerminalUploadItem>("/api/terminals/uploads", {
       method: "POST",
       headers,

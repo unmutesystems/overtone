@@ -375,6 +375,9 @@ export interface TerminalUploadItem {
   is_image: boolean;
   created_at: string;
   url: string;
+  terminal_id?: string | null;
+  project_name?: string | null;
+  terminal_title?: string | null;
 }
 
 export interface TerminalSession {
