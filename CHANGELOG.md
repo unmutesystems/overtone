@@ -3,7 +3,7 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
-## [1.0.0] - 2026-12-30
+## [1.0.0] - 2026-12-29
 
 First major release of Overtone — the self-hosted multi-model Agentic Development Environment (ADE) cockpit for **Antigravity (Gemini)**, **Claude Code**, and **Codex CLI**.
 

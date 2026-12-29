@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "overtone"
-version = "0.2.0"
+version = "1.0.0"
 description = "Overtone: Independent multi-model AI coding agent orchestration platform & operations dashboard"
 readme = "README.md"
 license = "MIT"
