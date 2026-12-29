@@ -772,6 +772,13 @@ details > .response-form { margin-top: 8px; }
 .term-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 .term-presets button { flex: 1; padding: 7px 10px; text-align: center; font-family: var(--mono); color: var(--ink2); border: 1px solid var(--line2); border-radius: 6px; }
 .term-presets button[aria-pressed="true"] { color: var(--accent); background: var(--selected-bg); border-color: var(--accent); }
+.term-mkdir {
+  display: flex; flex-direction: column; flex: none; gap: 10px; width: 100%; padding: 10px 12px;
+  border: 1px solid var(--line2); border-radius: 6px; background: var(--s1);
+}
+.term-mkdir p { margin: 0; overflow-wrap: anywhere; }
+.term-mkdir code { font: 12.5px var(--mono); }
+.term-mkdir > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .term-start { flex: none; min-width: 140px; min-height: 38px; align-self: flex-end; }
 .term-stage {
   position: relative; flex: 1; min-height: 0; background: var(--term-bg);
