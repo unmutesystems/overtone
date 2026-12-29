@@ -61,7 +61,10 @@ function Preview({ file, open }: { file: TerminalFile; open: (path: string) => v
       return <iframe title={name} sandbox="allow-scripts allow-forms" srcDoc={HTML_POLICY + (text ?? "")} />;
     case "markdown": {
       const parent = file.path.slice(0, file.path.lastIndexOf("/") + 1);
-      return <Markdown source={text ?? ""} onOpenFile={path => open(/^(?:\/|~\/|file:\/\/)/i.test(path) ? path : parent + path)} />;
+      const resolve = (path: string) => /^(?:\/|~\/|file:\/\/)/i.test(path) ? path : parent + path;
+      const endpoint = url.split("?")[0];
+      return <Markdown source={text ?? ""} onOpenFile={path => open(resolve(path))}
+        resolveImageUrl={path => `${endpoint}?path=${encodeURIComponent(resolve(path))}`} />;
     }
     case "text":
       return <Source file={file} />;

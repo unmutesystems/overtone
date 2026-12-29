@@ -939,6 +939,12 @@ details > .response-form { margin-top: 8px; }
   text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px;
 }
 .md-file:hover { text-decoration-color: currentColor; }
+.md-image:not([hidden]) {
+  display: block; max-width: 100%; margin: 8px 0; overflow: hidden; cursor: zoom-in;
+  border: 1px solid var(--line2); border-radius: 6px; background: var(--s2);
+}
+.md-image:hover { border-color: var(--accent); }
+.md-image img { display: block; max-height: min(42vh, 420px); object-fit: contain; }
 .file-peek { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--s1); }
 .file-peek > .peek-head { flex-direction: column; align-items: stretch; gap: 6px; padding-block: 8px; }
 .peek-head-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
