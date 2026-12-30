@@ -370,6 +370,27 @@ export type Artifact = ArtifactDetail;
 
 export type TerminalPreset = "shell" | "agy" | "claude" | "codex";
 
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  readable: boolean;
+  writable: boolean;
+  is_git_repo: boolean;
+  is_symlink: boolean;
+}
+
+export interface DirectoryListing {
+  path: string;
+  display_path: string;
+  parent: string | null;
+  home: string;
+  can_create: boolean;
+  requested_missing: boolean;
+  entries: DirectoryEntry[];
+  total_entries: number;
+  truncated: boolean;
+}
+
 export interface TerminalFile {
   kind: "image" | "video" | "audio" | "pdf" | "html" | "markdown" | "text" | "binary" | "directory";
   path: string;

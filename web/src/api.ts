@@ -14,6 +14,7 @@ import type {
   OverviewResponse,
   UpdatesResponse,
   UpgradeState,
+  DirectoryListing,
   TerminalFile,
   TerminalPreset,
   TerminalSession,
@@ -151,6 +152,17 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    }),
+  browseDirectories: (path?: string, showHidden = false, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ show_hidden: String(showHidden) });
+    if (path) query.set("path", path);
+    return fetchJson<DirectoryListing>(`/api/terminals/directories?${query}`, { signal });
+  },
+  createDirectory: (parent: string, name: string) =>
+    fetchJson<{ path: string; display_path: string; name: string }>("/api/terminals/directories", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parent, name }),
     }),
   getTerminals: () => fetchJson<{ count: number; terminals: TerminalSession[]; server_time: string }>("/api/terminals"),
   getTerminalFile: (terminalId: string, path: string, signal: AbortSignal) =>
