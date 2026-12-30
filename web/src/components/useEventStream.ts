@@ -7,6 +7,7 @@ export interface StreamHandlers {
   onTelemetry: (event: TelemetryEventItem) => void;
   onTaskUpdated: (taskId: string, status: string) => void;
   onOrchestratorUpdated: () => void;
+  onModelsUpdated: () => void;
   onArtifactUpdated: () => void;
   onNotification: (notification: HookNotification) => void;
   /** Called after every successful (re)connect except the first one. */
@@ -70,6 +71,7 @@ export function useEventStream(handlers: StreamHandlers): StreamState {
         if (data) latest.current.onTaskUpdated(data.task_id, data.status);
       });
       es.addEventListener("orchestrator_updated", () => latest.current.onOrchestratorUpdated());
+      es.addEventListener("models_updated", () => latest.current.onModelsUpdated());
       es.addEventListener("artifact_updated", () => latest.current.onArtifactUpdated());
       es.addEventListener("notification", (raw) => {
         const data = parse<HookNotification>(raw);

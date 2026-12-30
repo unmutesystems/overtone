@@ -141,7 +141,7 @@ main { padding: 12px 16px 24px; }
 .act-cancel.solid:hover:not(:disabled) { background: #911c2e; }
 .act-retry.solid:hover:not(:disabled) { background: #074975; }
 
-input[type="search"] {
+.model-editor input, input[type="search"] {
   height: 28px; border: 1px solid var(--line2); border-radius: 4px; background: var(--s1); padding: 0 8px; font-size: 12.5px;
 }
 input[type="search"] { width: 260px; max-width: 100%; }
@@ -312,6 +312,20 @@ table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   font: 600 11px var(--mono); padding: 2px 7px; border-radius: 10px;
   color: var(--prep); background: var(--s1); border: 1px solid var(--line2);
 }
+.model-actions, .model-controls, .model-editor { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.model-row { padding-top: 9px; border-top: 1px solid var(--line2); overflow-wrap: anywhere; }
+.model-controls label { display: flex; align-items: center; flex: 1 1 95px; min-width: 0; gap: 8px; cursor: pointer; }
+.model-controls input { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--accent); cursor: inherit; }
+.model-controls label:has(:disabled) { cursor: not-allowed; }
+.model-role {
+  margin: 3px 0 0 24px; padding: 0; color: var(--ink2); font-size: 11.5px; text-align: left;
+  background: transparent; border: 0; overflow-wrap: anywhere;
+}
+.model-role:enabled::after { content: " ✎"; color: var(--accent); }
+.model-role:enabled:hover { color: var(--accent); text-decoration: underline; }
+.model-editor { margin-top: 5px; }
+.model-editor input { flex: 1 1 100px; min-width: 0; color: var(--ink); }
+.paid-models, .paid-models .model-row { margin-top: 10px; }
 .provider-badge.ok { color: var(--run); border-color: light-dark(#8ac8af, #285541); }
 .provider-badge.ng { color: var(--fail); border-color: light-dark(#e2a3aa, #76303a); }
 .quota { display: flex; flex-direction: column; gap: 12px; }
@@ -772,6 +786,9 @@ details > .response-form { margin-top: 8px; }
 .term-rename { height: 22px; padding: 0 5px; }
 .term-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 .term-presets button { flex: 1; padding: 7px 10px; text-align: center; font-family: var(--mono); color: var(--ink2); border: 1px solid var(--line2); border-radius: 6px; }
+.term-presets button:disabled { color: var(--ink3); border-style: dashed; }
+.term-presets button:disabled .brand-logo { opacity: 0.55; }
+.term-presets small { display: block; margin-top: 3px; font: 11px var(--sans); }
 .term-presets button[aria-pressed="true"] { color: var(--accent); background: var(--selected-bg); border-color: var(--accent); }
 .term-mkdir {
   display: flex; flex-direction: column; flex: none; gap: 10px; width: 100%; padding: 10px 12px;
@@ -1005,13 +1022,14 @@ details > .response-form { margin-top: 8px; }
 }
 
 /* Release notes */
-.version-pill {
-  display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: -10px;
-  padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px;
-  color: var(--ink2); background: var(--s1); font-size: 11px;
+.brand-lockup { display: flex; align-items: center; gap: 3px; flex: none; }
+.brand-version {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 26px;
+  padding: 2px 5px 0; border: 0; border-radius: 5px; background: transparent;
+  color: var(--ink2); font-size: 11px; line-height: 1; letter-spacing: -0.02em;
 }
-.version-pill:hover { background: var(--s3); color: var(--ink); }
-.version-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.brand-version:is(:hover, :focus-visible) { background: var(--s2); color: var(--ink); }
+.brand-version i { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
 .release-dialog { width: min(680px, calc(100vw - 24px)); padding: 0; background: var(--s1); }
 .release-dialog[open] { display: flex; flex-direction: column; max-height: min(84dvh, 820px); }
 .release-header, .release-row { display: flex; align-items: center; gap: 10px; }
@@ -1027,7 +1045,6 @@ details > .response-form { margin-top: 8px; }
 .release-dialog small { color: var(--accent); margin-left: 6px; }
 .release-dialog article .release-row a { margin-left: auto; font-size: 12px; }
 @media (max-width: 800px) {
-  .version-pill { margin-left: -5px; }
   .release-dialog[open] { max-height: calc(100dvh - 24px); }
 }
 

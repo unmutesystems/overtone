@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { Icon } from "./shared";
 
 type Level = "info" | "error";
-export type ToastAction = { label: string; onClick: () => void };
+export type ToastAction = { label: string; onClick: () => void; onDismiss?: () => void };
 type Toast = { id: number; level: Level; text: string; action?: ToastAction };
 type Notifications = {
   notify: (level: Level, text: string, action?: ToastAction) => void;
@@ -66,7 +66,11 @@ function ToastItem({ item, remove }: { item: Toast; remove?: (id: number) => voi
         </button>
       )}
       <button type="button" className="btn btn-ghost icon-btn" aria-label="Dismiss notification"
-        onClick={() => remove ? remove(item.id) : setDismissed(true)}>
+        onClick={() => {
+          item.action?.onDismiss?.();
+          if (remove) remove(item.id);
+          else setDismissed(true);
+        }}>
         <Icon name="close" />
       </button>
     </div>

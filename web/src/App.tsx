@@ -3,7 +3,7 @@ import { useTheme } from "./components/theme";
 import { useLoadError, ToastProvider, useStatusToast, useToast } from "./components/toast";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import type { AgentSummary, ArtifactSummary, HookNotification, OverviewResponse, TelemetryEventItem, TerminalSession } from "./types";
+import type { AgentSummary, ArtifactSummary, HookNotification, OverviewResponse, TelemetryEventItem, TerminalsResponse, TerminalSession } from "./types";
 import { ActionsProvider } from "./components/actions";
 import { AgentDetailDrawer } from "./components/AgentDetailDrawer";
 import { AgentsView, DEFAULT_FILTERS, type AgentFilters } from "./components/AgentsView";
@@ -198,6 +198,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
   const [viewedId, setViewedId] = useState<string | null>(null);
   const [clock, setClock] = useState(Date.now);
   const [sessions, setSessions] = useState<TerminalSession[] | null>(null);
+  const [availablePresets, setAvailablePresets] = useState<TerminalsResponse["available_presets"]>();
   const [clockSkew, setClockSkew] = useState(0);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -221,6 +222,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
       const list = await api.getTerminals();
       if (request !== generation.current) return;
       setSessions(list.terminals);
+      setAvailablePresets(list.available_presets);
       const received = Date.now();
       setClock(received);
       setClockSkew(Date.parse(list.server_time) - received || 0);
@@ -298,7 +300,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     }
     return { statuses, readyCount, errorCount };
   }, [agents, sessions, clock, clockSkew, unread, seenAt]);
-  return { ...counts, viewedId, sessions, updateSessions, onView, setUnread, error, reload };
+  return { ...counts, viewedId, sessions, availablePresets, updateSessions, onView, setUnread, error, reload };
 }
 
 function terminalLabel(s: TerminalSession) {
@@ -380,6 +382,62 @@ export function App() {
   return <ToastProvider><Dashboard /></ToastProvider>;
 }
 
+const SEEN_VERSION = "overtone.seen_version";
+
+// Match the daemon's SemVer ordering, including pre-releases and ignoring build metadata.
+function parseVersion(version: string) {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?(?:\+[A-Za-z0-9.-]+)?$/.exec(version.trim());
+  if (!match) return;
+  return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") };
+}
+
+type ParsedVersion = NonNullable<ReturnType<typeof parseVersion>>;
+
+function isNewer(current: ParsedVersion, seen: ParsedVersion) {
+  for (const [i, value] of current.core.entries()) {
+    if (value !== seen.core[i]) return value > seen.core[i];
+  }
+  if (!current.pre || !seen.pre) return !current.pre && !!seen.pre;
+  for (const [i, a] of current.pre.entries()) {
+    const b = seen.pre[i];
+    if (b === undefined) return true;
+    if (a === b) continue;
+    const numeric = /^\d+$/;
+    if (numeric.test(a) !== numeric.test(b)) return numeric.test(b);
+    return numeric.test(a) ? Number(a) > Number(b) : a > b;
+  }
+  return false;
+}
+
+function useUpdatedToast(version: string | undefined, show: () => void) {
+  const [pending, setPending] = useState<string>();
+  useEffect(() => {
+    if (!version) return;
+    const current = parseVersion(version);
+    if (!current) return;
+    try {
+      const seen = parseVersion(localStorage.getItem(SEEN_VERSION) ?? "");
+      if (!seen) localStorage.setItem(SEEN_VERSION, version);
+      else if (isNewer(current, seen)) setPending(version);
+    } catch { /* Storage may be unavailable. */ }
+  }, [version]);
+
+  const action = useMemo(() => {
+    function markSeen() {
+      setPending(undefined);
+      try {
+        if (pending) localStorage.setItem(SEEN_VERSION, pending);
+      } catch { /* Keep the dismissal for this session. */ }
+    }
+    return {
+      label: "View release notes",
+      onClick: () => { markSeen(); show(); },
+      onDismiss: markSeen,
+    };
+  }, [pending, show]);
+  useStatusToast(!!pending && pending === version && `Updated to ${versionLabel(pending)}.`, "info", action);
+}
+
 function Dashboard() {
   const theme = useTheme();
   const [route, go] = useRoute();
@@ -393,7 +451,6 @@ function Dashboard() {
   const reloadApp = useCallback(() => window.location.reload(), []);
   const updateAction = useMemo(() => ({ label: "Reload", onClick: reloadApp }), [reloadApp]);
   const releases = useReleaseNotes(overview?.ui_build);
-  const whatsNew = useMemo(() => ({ label: "What's new", onClick: releases.show }), [releases.show]);
   const details = useMemo(() => ({ label: "Details", onClick: releases.show }), [releases.show]);
   const summary = overview?.updates;
   const updates = releases.data && (!summary || (releases.data.checked_at ?? "") > (summary.checked_at ?? ""))
@@ -401,11 +458,16 @@ function Dashboard() {
   const version = overview?.version || updates?.current_version;
   const available = updates?.update_available && updates.latest_version;
   const busy = !!releases.status;
+  const install = useMemo(() => ({
+    label: "Install & restart",
+    onClick: () => { if (available) void releases.upgrade(available); },
+  }), [available, releases.upgrade]);
+  useUpdatedToast(busy || updateAvailable ? undefined : version, releases.show);
   const artifacts = useArtifacts(route.view, busy);
   useStatusToast(!busy && error && `Cannot connect to the Overtone API: ${error}${overview ? " (Showing the last available data)" : ""}`);
   useStatusToast(!busy && updateAvailable && "A new version of Overtone is available.", "info", updateAction);
-  useStatusToast(!busy && !updateAvailable && !releases.error && !updates?.upgrading && !!available &&
-    `Overtone ${versionLabel(available)} is available.`, "info", whatsNew);
+  useStatusToast(!busy && !updateAvailable && !releases.checking && releases.data?.enabled !== false && !releases.error && !updates?.upgrading && !!available &&
+    `Overtone ${versionLabel(available)} is available.`, "info", install);
   useStatusToast(!releases.open && releases.status, "info", releases.timedOut ? updateAction : details);
   useStatusToast(!releases.open && releases.error, "error", details);
 
@@ -429,8 +491,12 @@ function Dashboard() {
   const next = waitingQueue[0];
   useStatusToast(!busy && terminals.error && `Could not load terminals: ${terminals.error}`);
 
-  const loadOverview = useCallback(async (checkAuth: boolean) => {
-    const next = await api.getOverview(checkAuth);
+  const [modelRevision, setModelRevision] = useState(0);
+  const authRequest = useRef(0);
+  const loadOverview = useCallback(async (checkAuth: boolean, refresh = false) => {
+    const request = checkAuth ? ++authRequest.current : authRequest.current;
+    const next = await api.getOverview(checkAuth, refresh);
+    if (request !== authRequest.current) return;
     if (next.ui_build) {
       if (initialUiBuild.current === null) initialUiBuild.current = next.ui_build;
       else if (next.ui_build !== initialUiBuild.current) setUpdateAvailable(true);
@@ -490,6 +556,7 @@ function Dashboard() {
       setAgents((list) => list.map((a) => (a.task_id === taskId ? { ...a, status } : a)));
       structuralChange();
     },
+    onModelsUpdated: () => setModelRevision(r => r + 1),
     onOrchestratorUpdated: structuralChange,
     onArtifactUpdated: artifacts.reload,
     onNotification: (n) => {
@@ -497,6 +564,7 @@ function Dashboard() {
       terminals.setUnread((list) => [...list.filter((u) => u.notification_id !== n.notification_id), n].slice(-UNREAD_LIMIT));
     },
     onReconnected: () => {
+      setModelRevision(r => r + 1);
       structuralChange();
       artifacts.reload();
     },
@@ -528,17 +596,19 @@ function Dashboard() {
   return (
     <ActionsProvider onDone={refreshAll}>
       <header className="topbar">
-        <a className="brand" href="#/terminals">
-          <img src="/icon.svg?v=3" alt="" width="22" height="22" />
-          Overtone
-        </a>
-        {version && (
-          <button type="button" className="version-pill mono" aria-haspopup="dialog"
-            aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
-            title="Release Notes" onClick={releases.show}>
-            {versionLabel(version)}{available && <i aria-hidden="true" />}
-          </button>
-        )}
+        <div className="brand-lockup">
+          <a className="brand" href="#/terminals">
+            <img src="/icon.svg?v=3" alt="" width="22" height="22" />
+            Overtone
+          </a>
+          {version && (
+            <button type="button" className="brand-version mono" aria-haspopup="dialog"
+              aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
+              title="Release notes & updates" onClick={releases.show}>
+              {versionLabel(version)}{available && <i aria-hidden="true" />}
+            </button>
+          )}
+        </div>
         <nav aria-label="Views">
           {VIEWS.map((v) => (
             <a
@@ -620,6 +690,7 @@ function Dashboard() {
             <Suspense fallback={terminalsActive && <Empty>Loading…</Empty>}>
               <TerminalsView
                 sessions={terminals.sessions}
+                availablePresets={terminals.availablePresets}
                 updateSessions={terminals.updateSessions}
                 statuses={terminals.statuses}
                 error={terminals.error}
@@ -671,7 +742,8 @@ function Dashboard() {
           ) : route.view === "orchestration" ? (
             <OrchestrationView revision={revision} agents={agents} selected={route.agent} onOpen={openAgent} />
           ) : (
-            <AnalyticsView overview={overview} revision={revision} />
+            <AnalyticsView overview={overview} revision={revision} modelRevision={modelRevision}
+              refreshAuth={() => loadOverview(true, true)} />
           )}
         </ErrorBoundary>
       </main>
