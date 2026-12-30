@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { ModelEntry, ModelsResponse, OverviewResponse } from "../types";
 import { BrandLogo } from "./BrandLogo";
+import { QuotaBurndown } from "./QuotaBurndown";
 import { QuotaPanel } from "./QuotaPanel";
 import { Empty, errorText, Panel, toText } from "./shared";
 import { useToast } from "./toast";
@@ -18,6 +19,7 @@ export function SubscriptionAuth({ overview, revision, modelRevision, refreshAut
   const [editing, setEditing] = useState<string | null>(null);
   const editTrigger = useRef<HTMLButtonElement | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
   const loadedRevision = useRef<number | null>(null);
 
   const busy = refreshing || !!saving;
@@ -61,6 +63,7 @@ export function SubscriptionAuth({ overview, revision, modelRevision, refreshAut
       refreshAuth(),
     ]);
     setRefreshing(false);
+    setHistoryRefresh(count => count + 1);
     for (const result of results) {
       if (result.status === "rejected") toast("error", `Could not refresh auth: ${errorText(result.reason)}`);
     }
@@ -174,6 +177,7 @@ export function SubscriptionAuth({ overview, revision, modelRevision, refreshAut
   return (
     <>
       <QuotaPanel overview={overview} revision={revision} actions={refreshButton} />
+      <QuotaBurndown revision={revision} refresh={historyRefresh} />
       <Panel title="Models" actions={
         <span className="model-actions">
           <button type="button" className="btn btn-sm" disabled={busy || !models.some(m => m.overridden)}

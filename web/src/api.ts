@@ -9,6 +9,7 @@ import type {
   CleanupResult,
   StorageSummary,
   CostAnalyticsResponse,
+  QuotaHistoryResponse,
   OrchestrationGraph,
   OrchestrationQuery,
   ModelEntry,
@@ -123,6 +124,7 @@ export const api = {
   resumeAgent: (taskId: string) =>
     fetchJson<ControlResponse>(`/api/agents/${encodeURIComponent(taskId)}/resume`, { method: "POST" }),
   getCostAnalytics: () => fetchJson<CostAnalyticsResponse>("/api/analytics/cost"),
+  getQuotaHistory: () => fetchJson<QuotaHistoryResponse>("/api/analytics/quota-history"),
   getOrchestration: (query: OrchestrationQuery) => {
     const params = new URLSearchParams({
       scope: query.scope,
