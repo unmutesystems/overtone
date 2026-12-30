@@ -3,6 +3,23 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.2.0] - 2026-12-30
+
+### Antigravity (Gemini) Subagent Adapter
+
+- Added the `agy_cli` subagent adapter with **Gemini Neon** (`gemini-4-neon-high`) and **Gemini Helium** (`gemini-helium-high`) using Antigravity CLI headless `stream-json` mode with Google OAuth sign-in verification, per-model plan availability checks via `agy models`, strict paid-API env stripping, `useG1Credits: false`, and session `permissions.deny` guards.
+
+### Dynamic Model Routing & Usage Tab Controls
+
+- Added per-model **ON/OFF checkboxes**, **inline routing `role` editing**, individual **Reset**, header **Reset to defaults** (`POST /api/models/reset`), and **Refresh auth** inside the Usage tab's Subscription Auth cards — applied immediately without restarting the daemon and persisted in SQLite.
+- Unified model routing around `config.yaml` + GUI overrides (Single Source of Truth): removed hardcoded model lists from rules, skills, and MCP instructions so orchestrators always route from `list_models()` `available_models` and their live `role` descriptions.
+- Added fail-fast auth/availability validation on `submit_task` that immediately reports currently available models when a requested model is disabled, uninstalled, unauthenticated, or outside the active plan.
+
+### Terminals Launcher & In-App Update UX
+
+- `+ Add new` now detects installed CLIs via `available_presets` in `GET /api/terminals`, visually disables uninstalled CLIs as `Not installed`, auto-selects an installed preset, and formats launcher errors (such as missing commands) into user-friendly messages.
+- Improved the update notification flow: the pre-update toast now offers direct **Install & restart**, a one-time **Updated to vX.Y.Z.** toast with **View release notes** appears after restarting onto a new version, and the topbar version display has been refined into a clean typographic lockup.
+
 ## [1.1.0] - 2026-12-30
 
 ### Terminals & Directory Picker
