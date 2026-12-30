@@ -15,7 +15,7 @@ import os
 import time
 import uuid
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -61,14 +61,18 @@ from overtone.storage import (
     UNSET,
     DispatcherStore,
     ModelOverride,
+    same_quota_reset,
 )
 from overtone.telemetry import (
     PROVIDER_LABELS,
     AgyUsageCollector,
     CodexQuotaCollector,
     build_provider_quota,
+    classify_quota_window,
+    collect_claude_quota_history_in_logs,
     enrich_usage_costs,
     find_claude_quota_in_logs,
+    parse_utc_iso,
     ProviderAccountCollector,
 )
 from overtone.terminals import RemoteTerminalManager, TerminalManager
@@ -97,6 +101,30 @@ def generate_task_id(prefix: str = "task") -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     short = uuid.uuid4().hex[:6]
     return f"{prefix}-{stamp}-{short}"
+
+
+def _current_window_points(
+    points: list[dict[str, Any]],
+    reset_time: str | None,
+    window_start: str | None,
+    window_seconds: int | None,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """The stored points that belong to the current window (else to the latest one, unless it has ended)."""
+    if reset_time is None:
+        latest = points[-1]["reset_time"] if points else None
+        if latest and datetime.fromisoformat(latest) <= now:
+            return []
+        reset_time = latest
+        if window_seconds:
+            end = datetime.fromisoformat(latest) if latest else now
+            window_start = (end - timedelta(seconds=window_seconds)).isoformat()
+    return [
+        {"observed_at": p["observed_at"], "remaining_fraction": p["remaining_fraction"]}
+        for p in points
+        if (window_start is None or p["observed_at"] >= window_start)
+        and (reset_time is None or p["reset_time"] is None or same_quota_reset(p["reset_time"], reset_time))
+    ]
 
 
 class AgentDispatcher:
@@ -134,6 +162,9 @@ class AgentDispatcher:
             agy_binary=self.config.agy_cli.binary,
         )
         self._claude_quota_seeded = False
+        self._quota_history_seeded: set[str] = set()
+        self._quota_history_seed_lock = asyncio.Lock()
+        self._quota_sampler_task: asyncio.Task[None] | None = None
 
         self._global_semaphore = asyncio.Semaphore(self.config.max_concurrency)
         self._project_semaphores: dict[str, asyncio.Semaphore] = {}
@@ -395,6 +426,8 @@ class AgentDispatcher:
                 self.store.save_provider_quota("claude", event.details["quota"])
             except Exception:  # quota display must never fail a running task
                 logger.warning("Could not persist Claude quota snapshot", exc_info=True)
+            # Seed first: a live point would otherwise make the history look already seeded.
+            await self._record_quota_history("claude", event.details.get("quota"))
             return 0
         event_id = self.store.record_event(event)
         payload = event.to_dict()
@@ -439,6 +472,10 @@ class AgentDispatcher:
             if interrupted:
                 logger.warning("Reconciled %d interrupted tasks from previous run: %s", len(interrupted), interrupted)
             self._scheduler_task = asyncio.create_task(self._scheduler_loop(), name="overtone-scheduler")
+            if self.config.telemetry.quota_sample_interval_seconds > 0:
+                self._quota_sampler_task = asyncio.create_task(
+                    self._quota_sampler_loop(), name="overtone-quota-sampler"
+                )
         else:
             logger.info("Another Overtone scheduler holds scheduler.lock; running in passive/proxy-safe mode.")
         self._started = True
@@ -463,6 +500,14 @@ class AgentDispatcher:
             except asyncio.CancelledError:
                 pass
             self._scheduler_task = None
+
+        if self._quota_sampler_task:
+            self._quota_sampler_task.cancel()
+            try:
+                await self._quota_sampler_task
+            except asyncio.CancelledError:
+                pass
+            self._quota_sampler_task = None
 
         if self._running_tasks:
             await asyncio.gather(*list(self._running_tasks.values()), return_exceptions=True)
@@ -1196,9 +1241,36 @@ class AgentDispatcher:
             snapshot = self.store.get_provider_quota("claude")
         return snapshot
 
-    async def _collect_provider_quotas(
-        self, agy_usage: dict[str, Any], *, claude_email: str | None = None
-    ) -> dict[str, Any]:
+    async def _seed_quota_history(self, provider: str) -> None:
+        """Once per process, backfill an empty Claude/Codex history from local logs (no CLI is run)."""
+        if provider not in ("claude", "codex"):
+            return
+        async with self._quota_history_seed_lock:
+            if provider in self._quota_history_seeded:
+                return
+            self._quota_history_seeded.add(provider)
+            if self.store.has_quota_history(provider):
+                return
+
+            def seed() -> None:
+                if provider == "claude":
+                    snapshots = collect_claude_quota_history_in_logs(self.config.tasks_dir)
+                else:
+                    snapshots = self.codex_collector.collect_history()
+                self.store.record_quota_history_batch(provider, snapshots)
+
+            await asyncio.to_thread(seed)
+
+    async def _record_quota_history(self, provider: str, snapshot: dict[str, Any] | None) -> None:
+        try:
+            await self._seed_quota_history(provider)
+            if snapshot:
+                self.store.record_quota_history(provider, snapshot)
+        except Exception:  # history is display-only and must never fail a task or a page
+            logger.warning("Could not record %s quota history", provider, exc_info=True)
+
+    async def _collect_quota_snapshots(self, agy_usage: dict[str, Any]) -> dict[str, dict[str, Any] | None]:
+        """Latest observed snapshot per provider, also appended to the quota history."""
         agy_snapshot = None
         if agy_usage.get("available"):
             agy_snapshot = {
@@ -1206,11 +1278,21 @@ class AgentDispatcher:
                 "collected_at": agy_usage.get("collected_at"),
                 "source": "agy_usage_cli",
             }
-        claude, codex, accounts = await asyncio.gather(
-            self._claude_quota_snapshot(),
-            self.codex_collector.collect(),
+        claude, codex = await asyncio.gather(self._claude_quota_snapshot(), self.codex_collector.collect())
+        snapshots = {"antigravity": agy_snapshot, "claude": claude, "codex": codex}
+        for provider, snapshot in snapshots.items():
+            # build_provider_quota() drops the values of windows that have already reset.
+            await self._record_quota_history(provider, build_provider_quota(provider, snapshot))
+        return snapshots
+
+    async def _collect_provider_quotas(
+        self, agy_usage: dict[str, Any], *, claude_email: str | None = None
+    ) -> dict[str, Any]:
+        snapshots, accounts = await asyncio.gather(
+            self._collect_quota_snapshots(agy_usage),
             self.account_collector.collect(claude_email=claude_email),
         )
+        agy_snapshot, claude, codex = snapshots["antigravity"], snapshots["claude"], snapshots["codex"]
         return {
             "antigravity": build_provider_quota(
                 "antigravity", agy_snapshot, reason=agy_usage.get("reason"), account=accounts["antigravity"]
@@ -1228,6 +1310,66 @@ class AgentDispatcher:
                 account=accounts["codex"],
             ),
         }
+
+    async def get_quota_history(self) -> dict[str, Any]:
+        """Current quota buckets, each with its observed points in the current window."""
+        snapshots = await self._collect_quota_snapshots(await self._collect_agy_usage())
+        history = self.store.get_quota_history(days=14)
+        now = datetime.now(timezone.utc)
+        series: list[dict[str, Any]] = []
+        for provider, snapshot in snapshots.items():
+            quota = build_provider_quota(provider, snapshot, now=now)
+            for group in quota["groups"]:
+                for bucket in group.get("buckets") or []:
+                    bucket_id = str(bucket.get("id") or bucket.get("name") or "")
+                    window = str(bucket.get("window") or "")
+                    kind, seconds = classify_quota_window(window, bucket_id)
+                    reset_time = parse_utc_iso(bucket.get("reset_time"))
+                    window_start = None
+                    if reset_time and seconds:
+                        window_start = (datetime.fromisoformat(reset_time) - timedelta(seconds=seconds)).isoformat()
+                    series.append(
+                        {
+                            "provider": provider,
+                            "label": PROVIDER_LABELS[provider],
+                            "group_name": group.get("name") or "",
+                            "bucket_id": bucket_id,
+                            "bucket_name": bucket.get("name") or bucket_id,
+                            "window": window,
+                            "window_kind": kind,
+                            "window_seconds": seconds,
+                            "window_start": window_start,
+                            "reset_time": reset_time,
+                            "current_remaining": bucket.get("remaining_fraction"),
+                            "points": _current_window_points(
+                                history.get((provider, bucket_id), []), reset_time, window_start, seconds, now
+                            ),
+                        }
+                    )
+        return {
+            "generated_at": now.isoformat(),
+            "sample_interval_seconds": self.config.telemetry.quota_sample_interval_seconds,
+            "series": series,
+        }
+
+    async def _quota_sampler_loop(self) -> None:
+        interval = self.config.telemetry.quota_sample_interval_seconds
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self._sample_quota_history()
+            except Exception as exc:
+                logger.warning("Quota sampling failed: %s", redact_secrets(str(exc)))
+
+    async def _sample_quota_history(self) -> None:
+        """Record current quotas. Skips account lookups, and `agy usage` when something else ran it lately."""
+        max_age = self.config.telemetry.quota_sample_interval_seconds / 2
+        agy_usage = self.agy_collector.cached_within(max_age) or await self._collect_agy_usage()
+        await self._collect_quota_snapshots(agy_usage)
 
     async def _check_cli_auth(self, provider: str, adapter_name: str) -> dict[str, Any]:
         """Run one adapter's local auth status check and shape it as ProviderAuth."""

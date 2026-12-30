@@ -653,6 +653,11 @@ def _to_utc_iso(value: Any) -> str | None:
         return None
 
 
+def parse_utc_iso(value: Any) -> str | None:
+    """Normalized UTC ISO string of a timestamp (None if unusable); these sort chronologically."""
+    return _to_utc_iso(value)
+
+
 def _parse_iso(value: str | None) -> datetime:
     iso = _to_utc_iso(value)
     return datetime.fromisoformat(iso) if iso else datetime.min.replace(tzinfo=timezone.utc)
@@ -660,6 +665,16 @@ def _parse_iso(value: str | None) -> datetime:
 
 def _clamp_fraction(value: float) -> float:
     return round(min(1.0, max(0.0, value)), 6)
+
+
+def classify_quota_window(window: str, bucket_id: str) -> tuple[str, int | None]:
+    """Canonical (window_kind, window_seconds) of a quota bucket."""
+    text = f"{window} {bucket_id}".lower()
+    if "5h" in text or "five_hour" in text:
+        return "5h", 18000
+    if "7d" in text or "weekly" in text or "seven_day" in text:
+        return "7d", 604800
+    return "other", None
 
 
 def _claude_window_label(window_type: str) -> str:
@@ -890,6 +905,44 @@ def find_claude_quota_in_logs(tasks_dir: Path, *, max_files: int = 30) -> dict[s
     return best
 
 
+def collect_claude_quota_history_in_logs(
+    tasks_dir: Path, *, max_days: int = 14, max_files: int = 50
+) -> list[dict[str, Any]]:
+    """Past Claude quota snapshots from `<tasks_dir>/*/execution.log`, oldest first."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_days)
+    found: list[dict[str, Any]] = []
+    for mtime, path in _newest_files(Path(tasks_dir), "*/execution.log", max_files):
+        if mtime < cutoff.timestamp():
+            break
+        try:
+            text = _read_head_tail(path, _LOG_HEAD_BYTES, _LOG_TAIL_BYTES)
+        except OSError:
+            continue
+        undated: dict[str, Any] | None = None
+        for line in text.splitlines():
+            if not line.startswith("{") or "rate_limit_event" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            written_at = _to_utc_iso(obj.get("written_at"))
+            snapshot = parse_claude_rate_limit_event(obj, collected_at=written_at or _to_utc_iso(mtime))
+            if not snapshot:
+                continue
+            if written_at:
+                found.append(snapshot)
+            else:
+                # Only the last event of a file can be dated by the file's mtime.
+                undated = snapshot
+        if undated:
+            found.append(undated)
+    found = [s for s in found if _parse_iso(s["collected_at"]) >= cutoff]
+    return sorted(found, key=lambda s: _parse_iso(s["collected_at"]))
+
+
 def parse_codex_rate_limits(rate_limits: Any, *, observed_at: str) -> dict[str, Any] | None:
     """Turn a Codex session `rate_limits` object into a ProviderQuota snapshot (None if unusable)."""
     if not isinstance(rate_limits, dict):
@@ -979,6 +1032,35 @@ class CodexQuotaCollector:
                     break
         return best
 
+    def collect_history(self, max_days: int = 14, *, max_files: int = 50) -> list[dict[str, Any]]:
+        """Past rate_limits snapshots, oldest first. Blocking; `record_quota_history` thins them out."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max_days)
+        found: list[dict[str, Any]] = []
+        for mtime, path in _newest_files(self.sessions_dir, "**/*.jsonl", max_files):
+            if mtime < cutoff.timestamp():
+                break
+            try:
+                text = _read_head_tail(path, _LOG_HEAD_BYTES, _LOG_TAIL_BYTES)
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if '"rate_limits"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                payload = obj.get("payload") if isinstance(obj, dict) else None
+                if not isinstance(payload, dict):
+                    continue
+                observed_at = _to_utc_iso(obj.get("timestamp"))
+                if not observed_at or _parse_iso(observed_at) < cutoff:
+                    continue
+                snapshot = parse_codex_rate_limits(payload.get("rate_limits"), observed_at=observed_at)
+                if snapshot:
+                    found.append(snapshot)
+        return sorted(found, key=lambda s: _parse_iso(s["collected_at"]))
+
     async def collect(self, *, force: bool = False) -> dict[str, Any] | None:
         now = time.monotonic()
         if not force and self._cached_at is not None and (now - self._cached_at) < self.cache_seconds:
@@ -999,6 +1081,12 @@ class AgyUsageCollector:
 
     def invalidate(self) -> None:
         self._cached = None
+
+    def cached_within(self, max_age_seconds: float) -> dict[str, Any] | None:
+        """The last result if it is younger than `max_age_seconds`, without running anything."""
+        if self._cached is not None and (time.monotonic() - self._cached_at) < max_age_seconds:
+            return self._cached
+        return None
 
     def _find_agy(self) -> str | None:
         found = shutil.which(self.binary)

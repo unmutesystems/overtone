@@ -369,6 +369,9 @@ def create_http_app(
             }
         )
 
+    async def api_analytics_quota_history(_request: Request) -> JSONResponse:
+        return JSONResponse(await disp.get_quota_history())
+
     async def api_analytics_export(request: Request) -> Response:
         fmt = request.query_params.get("format", "json").lower()
         if fmt == "csv":
@@ -667,6 +670,7 @@ def create_http_app(
         Route("/api/analytics/usage", api_analytics_usage),
         Route("/api/analytics/usage/export", api_analytics_export),
         Route("/api/analytics/cost", api_analytics_cost),
+        Route("/api/analytics/quota-history", api_analytics_quota_history),
         Route("/api/orchestration", api_orchestration),
         Route("/api/artifacts", api_list_artifacts),
         Route("/api/artifacts", api_publish_artifact, methods=["POST"]),
