@@ -53,7 +53,7 @@ export function ConcurrencyMeter({ agents, onSaved }: Props) {
   const label = `Adjust concurrency (${running} running, ${max} slots)`;
   return (
     <span className="concurrency" ref={root}>
-      <button type="button" className="btn concurrency-meter" ref={trigger}
+      <button type="button" className="concurrency-meter" ref={trigger}
         aria-label={label} title={label} aria-expanded={open} aria-haspopup="dialog"
         onClick={() => setOpen(!open)}>
         {Array.from({ length: max }, (_, i) => (

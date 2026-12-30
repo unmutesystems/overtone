@@ -95,12 +95,12 @@ pre { margin: 0; }
 .topbar nav a[aria-current] { color: var(--ink); border-bottom-color: var(--accent); }
 .topbar-end { margin-left: auto; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .concurrency { position: relative; display: flex; }
-.btn.concurrency-meter {
-  height: 32px; min-width: 34px; max-width: 94px; padding: 0 7px; gap: 2px;
-  border-radius: 7px; background: var(--s1); border-color: var(--line);
+.concurrency-meter {
+  display: inline-flex; align-items: center; gap: 3px; height: 28px; padding: 0 6px;
+  border: 0; border-radius: 6px; background: transparent; cursor: pointer;
 }
-.concurrency-meter[aria-expanded="true"] { border-color: var(--accent); }
-.concurrency-meter i { flex: 0 1 5px; height: 16px; border-radius: 1px; background: var(--line2); }
+.concurrency-meter:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--s2); }
+.concurrency-meter i { flex: none; width: 5px; height: 14px; border-radius: 1.5px; background: var(--line2); }
 .concurrency-meter i.running { background: var(--run); }
 .concurrency-panel {
   position: absolute; z-index: 21; top: calc(100% + 6px); right: 0;
@@ -932,7 +932,8 @@ details > .response-form { margin-top: 8px; }
 @media (max-width: 480px) {
   .topbar-end { gap: 4px; }
   .stream { font-size: 0; gap: 0; }
-  .btn.concurrency-meter { max-width: 70px; gap: 1px; padding: 0 5px; }
+  .concurrency-meter { gap: 2px; padding: 0 4px; }
+  .concurrency-meter i { width: 4px; height: 12px; }
   .concurrency-panel { right: -76px; }
   .topbar .brand { font-size: 0; gap: 0; }
   .topbar .terminal-next { padding-inline: 6px; }
