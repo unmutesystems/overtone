@@ -447,6 +447,189 @@ def parse_codex_jsonl_line(
     return [], obj
 
 
+def extract_agy_usage(usage: dict[str, Any]) -> dict[str, int]:
+    """Map one agy `usage` block to canonical token fields.
+
+    Unlike Codex, agy's `input_tokens` already EXCLUDES `cache_read_tokens`, so nothing is subtracted.
+    `output_tokens` already includes `thinking_tokens`, which must not be added again.
+    """
+    return {
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "thinking_tokens": int(usage.get("thinking_tokens") or 0),
+        "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
+        "cache_creation_tokens": 0,
+    }
+
+
+def agy_error_message(error: Any) -> str:
+    """Text of an agy `error` value: a string or {"type", "message"}."""
+    if isinstance(error, dict):
+        parts = [str(error[key]) for key in ("type", "message") if error.get(key)]
+        return ": ".join(parts) or json.dumps(error, ensure_ascii=False)
+    return str(error or "")
+
+
+def _agy_step_key(step: dict[str, Any]) -> str:
+    """Step indexes are only unique within one conversation."""
+    return f"{step.get('conversation_id') or ''}:{step.get('step_index')}"
+
+
+def parse_agy_stream_json_line(
+    task_id: str,
+    raw_line: str,
+    *,
+    default_model: str,
+    text_buffer: dict[str, str] | None = None,
+) -> tuple[list[TelemetryEvent], dict[str, Any] | None]:
+    """Normalize one NDJSON line from `agy --output-format stream-json`.
+
+    Returns the telemetry events and the decoded object (None if the line is not a JSON object).
+    A finished `agent_response` emits a per-turn `model_call`; `result` emits the cumulative `token_usage`.
+
+    Responses are streamed as `text_delta`. With `text_buffer` (one dict for the whole run), the deltas are joined
+    and the finished step of the returned object holds the whole text.
+    """
+    line = raw_line.strip()
+    if not line.startswith("{"):
+        return [], None
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return [], None
+    if not isinstance(obj, dict):
+        return [], None
+
+    def _event(event_type: str, message: str, **kwargs: Any) -> TelemetryEvent:
+        return TelemetryEvent(
+            task_id=task_id,
+            event_type=event_type,
+            provider="agy_cli",
+            model=kwargs.pop("model", default_model),
+            message=message,
+            **kwargs,
+        )
+
+    kind = obj.get("event")
+    payload = obj.get(kind) if isinstance(kind, str) else None
+    if not isinstance(payload, dict):
+        payload = {}
+
+    if kind == "init":
+        model = str(payload.get("model") or default_model)
+        return [
+            _event(
+                "agent_started",
+                f"Antigravity session initialized with model={model}",
+                model=model,
+                details={
+                    "session_id": obj.get("conversation_id") or payload.get("conversation_id"),
+                    "permission_mode": payload.get("permission_mode"),
+                },
+            )
+        ], obj
+
+    if kind == "result":
+        events: list[TelemetryEvent] = []
+        status = str(payload.get("status") or "")
+        if status != "SUCCESS":
+            message = redact_secrets(agy_error_message(payload.get("error")))[:500]
+            events.append(_event("error", message or f"agy finished with status={status or 'unknown'}"))
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            t = extract_agy_usage(usage)
+            events.append(
+                _event(
+                    "token_usage",
+                    f"Cumulative task usage: in={t['input_tokens']} out={t['output_tokens']} "
+                    f"think={t['thinking_tokens']} cache_r={t['cache_read_tokens']} turns={payload.get('num_turns')}",
+                    is_cumulative=True,
+                    details={"status": status, "num_turns": payload.get("num_turns")},
+                    **t,
+                )
+            )
+        return events, obj
+
+    if kind == "error":
+        return [_event("error", redact_secrets(agy_error_message(obj.get("error") or obj.get("message")))[:500])], obj
+
+    if kind != "step_update":
+        return [], obj
+
+    state = payload.get("state")
+    step_key = _agy_step_key(payload)
+
+    if payload.get("step_type") == "agent_response":
+        text = str(payload.get("text_delta") or "")
+        if text_buffer is not None:
+            earlier = text_buffer.pop(step_key, "")
+            # The last update may carry either the final delta or the whole text.
+            if not (state == "DONE" and earlier and text.startswith(earlier)):
+                text = earlier + text
+            if state != "DONE":
+                text_buffer[step_key] = text
+        if state != "DONE":
+            return [], obj
+        payload["text_delta"] = text
+        events = []
+        clean = redact_secrets(text).strip()
+        if clean:
+            events.append(
+                _event("assistant_message", clean[:500], details={"step": step_key, "length": len(clean)})
+            )
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            t = extract_agy_usage(usage)
+            events.append(
+                _event(
+                    "model_call",
+                    f"Turn usage: in={t['input_tokens']} out={t['output_tokens']} "
+                    f"think={t['thinking_tokens']} cache_r={t['cache_read_tokens']}",
+                    is_cumulative=False,
+                    details={"step": step_key},
+                    **t,
+                )
+            )
+        return events, obj
+
+    if payload.get("step_type") != "tool":
+        return [], obj
+
+    info = payload.get("tool_info") if isinstance(payload.get("tool_info"), dict) else {}
+    tool_name = str(payload.get("tool_name") or info.get("name") or "tool")
+    params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+    if state == "ACTIVE":
+        command = None
+        if tool_name == "run_command":
+            raw = next((params[k] for k in ("command", "CommandLine", "command_line") if params.get(k)), None)
+            command = redact_secrets(str(raw))[:400] if raw else None
+        preview = command or redact_secrets(json.dumps(params, ensure_ascii=False))[:300]
+        return [
+            _event(
+                "tool_use",
+                f"Tool call: {tool_name} — {preview}",
+                tool_name=tool_name,
+                command=command,
+                details={"step": step_key, "input_preview": preview},
+            )
+        ], obj
+    if state in ("DONE", "ERROR"):
+        error = info.get("error")
+        is_error = state == "ERROR" or bool(error)
+        raw_output = agy_error_message(error) if error else info.get("output")
+        if raw_output is not None and not isinstance(raw_output, str):
+            raw_output = json.dumps(raw_output, ensure_ascii=False)
+        output = redact_secrets(raw_output or "").strip()[:300]
+        return [
+            _event(
+                "tool_result",
+                f"Tool result ({'error' if is_error else 'ok'}): {output or tool_name}",
+                details={"step": step_key, "tool_name": tool_name, "is_error": is_error},
+            )
+        ], obj
+    return [], obj
+
+
 PROVIDER_LABELS = {"antigravity": "Antigravity", "claude": "Claude", "codex": "Codex"}
 
 _WINDOW_NAMES = {"5h": "Five Hour Limit Remaining", "7d": "Weekly Limit Remaining"}
@@ -764,6 +947,9 @@ class CodexQuotaCollector:
         self._cached: dict[str, Any] | None = None
         self._cached_at: float | None = None
 
+    def invalidate(self) -> None:
+        self._cached_at = None
+
     def _scan(self) -> dict[str, Any] | None:
         best: dict[str, Any] | None = None
         for mtime, path in _newest_files(self.sessions_dir, "**/*.jsonl", self.max_files):
@@ -805,16 +991,20 @@ class CodexQuotaCollector:
 class AgyUsageCollector:
     """Passively collects Antigravity CLI orchestrator quota info via `agy usage --json` (zero LLM calls)."""
 
-    def __init__(self, cache_seconds: int = 60) -> None:
+    def __init__(self, cache_seconds: int = 60, *, binary: str = "agy") -> None:
         self.cache_seconds = cache_seconds
+        self.binary = binary
         self._cached: dict[str, Any] | None = None
         self._cached_at: float = 0.0
 
+    def invalidate(self) -> None:
+        self._cached = None
+
     def _find_agy(self) -> str | None:
-        found = shutil.which("agy")
+        found = shutil.which(self.binary)
         if found:
             return found
-        local = Path.home() / ".local" / "bin" / "agy"
+        local = Path.home() / ".local" / "bin" / self.binary
         if local.is_file():
             return str(local)
         return None
@@ -923,14 +1113,19 @@ class ProviderAccountCollector:
         claude_binary: str | None = "claude",
         codex_auth_path: Path | None = None,
         cache_seconds: int = 300,
+        agy_binary: str = "agy",
     ) -> None:
         """`collect_agy=False` and `claude_binary=None` skip the respective CLI."""
         codex_home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
         self.collect_agy = collect_agy
+        self.agy_binary = agy_binary
         self.claude_binary = claude_binary
         self.codex_auth_path = Path(codex_auth_path) if codex_auth_path else Path(codex_home) / "auth.json"
         self.cache_seconds = cache_seconds
         self._cache: dict[str, tuple[float, str | None]] = {}
+
+    def invalidate(self) -> None:
+        self._cache.clear()
 
     @staticmethod
     def _find_cli(binary: str) -> str | None:
@@ -967,7 +1162,7 @@ class ProviderAccountCollector:
     async def _antigravity(self) -> str | None:
         if not self.collect_agy:
             return None
-        return parse_agy_login_status(await self._run("agy", "login", "--status"))
+        return parse_agy_login_status(await self._run(self.agy_binary, "login", "--status"))
 
     async def _claude(self) -> str | None:
         if not self.claude_binary:

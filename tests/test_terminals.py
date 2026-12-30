@@ -17,6 +17,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from overtone import terminals as terminals_mod
+from overtone.config import AgyCliConfig
 from overtone.dispatcher import AgentDispatcher
 from tests.conftest import asgi_client, git, make_dispatcher, make_test_config, running, serve
 
@@ -679,3 +680,34 @@ async def test_directories_reject_cross_site_requests(dispatcher: AgentDispatche
         assert (await client.post(DIRECTORIES_URL, json=body, headers=evil)).status_code == 403
         assert (await client.post(DIRECTORIES_URL, content=json.dumps(body))).status_code == 400
     assert not (tmp_path / "evil").exists()
+
+
+async def test_available_presets_follow_config_and_path(
+    dispatcher: AgentDispatcher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for path in (bin_dir / "claude", tmp_path / "custom-agy"):
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+    (bin_dir / "codex").write_text("not executable")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    dispatcher.config.agy_cli = AgyCliConfig(binary=str(tmp_path / "custom-agy"))
+
+    async with asgi_client(dispatcher) as client:
+        listed = (await client.get("/api/terminals")).json()
+    assert listed["available_presets"] == {
+        "agy": {"installed": True, "binary": str(tmp_path / "custom-agy")},
+        "claude": {"installed": True, "binary": str(bin_dir / "claude")},
+        "codex": {"installed": False, "binary": "codex"},
+        "shell": {"installed": True, "binary": "/bin/sh"},
+    }
+
+    # Like a launch, detection also looks in ~/.local/bin.
+    local_bin = Path(os.environ["HOME"]) / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (local_bin / "codex").write_text("#!/bin/sh\n")
+    (local_bin / "codex").chmod(0o755)
+    assert terminals_mod.detect_presets(dispatcher.config)["codex"] == {
+        "installed": True, "binary": str(local_bin / "codex"),
+    }

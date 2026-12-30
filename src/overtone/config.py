@@ -104,6 +104,15 @@ class CodexCliConfig:
 
 
 @dataclass(frozen=True)
+class AgyCliConfig:
+    # Tool approval and the deny rules are intentionally not configurable; see AgyCliAdapter.
+    binary: str = "agy"
+    auth_check_timeout_seconds: int = 15
+    graceful_shutdown_seconds: int = 10
+    sandbox: bool = False  # passes --sandbox (terminal restrictions)
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     name: str
     provider: str
@@ -136,6 +145,7 @@ class DispatcherConfig:
     pricing_reference: dict[str, ModelPricing] = field(default_factory=dict)
     claude_code: ClaudeCodeConfig = field(default_factory=ClaudeCodeConfig)
     codex_cli: CodexCliConfig = field(default_factory=CodexCliConfig)
+    agy_cli: AgyCliConfig = field(default_factory=AgyCliConfig)
     models: dict[str, ModelConfig] = field(default_factory=dict)
     config_source: str = ""
 
@@ -362,6 +372,14 @@ def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
         sandbox=str(cx_raw.get("sandbox", "danger-full-access")),
     )
 
+    agy_raw = raw.get("agy_cli", {}) or {}
+    agy_cli = AgyCliConfig(
+        binary=str(agy_raw.get("binary", "agy")),
+        auth_check_timeout_seconds=int(agy_raw.get("auth_check_timeout_seconds", 15)),
+        graceful_shutdown_seconds=int(agy_raw.get("graceful_shutdown_seconds", 10)),
+        sandbox=bool(agy_raw.get("sandbox", False)),
+    )
+
     models: dict[str, ModelConfig] = {}
     for model_name, m_raw in (raw.get("models", {}) or {}).items():
         if not isinstance(m_raw, dict):
@@ -397,6 +415,7 @@ def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
         pricing_reference=pricing_reference,
         claude_code=claude_code,
         codex_cli=codex_cli,
+        agy_cli=agy_cli,
         models=models,
         config_source=" + ".join(sources),
     )

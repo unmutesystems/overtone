@@ -14,7 +14,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from overtone.models import (
     ACTIVE_STATUSES,
@@ -138,6 +138,26 @@ def _encode_payload(payload: Any) -> str:
     if size > MAX_PAYLOAD_BYTES:
         raise ValueError(f"PAYLOAD_TOO_LARGE: 'payload' exceeds {MAX_PAYLOAD_BYTES} bytes.")
     return encoded
+
+
+# Marks an override field that set_model_override() leaves as it is (None clears it).
+UNSET: Any = object()
+
+_MODEL_OVERRIDES_DDL = """
+CREATE TABLE IF NOT EXISTS model_overrides (
+    model_name TEXT PRIMARY KEY,
+    enabled INTEGER,
+    role TEXT,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class ModelOverride(NamedTuple):
+    """The user's GUI choices for one model. None means config.yaml decides."""
+
+    enabled: bool | None = None
+    role: str | None = None
 
 
 class DispatcherStore:
@@ -313,7 +333,10 @@ class DispatcherStore:
                     snapshot_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                -- User ON/OFF choices per catalog model; they win over `enabled` in the config file
                 """
+                + _MODEL_OVERRIDES_DDL
             )
             self._migrate_existing_columns()
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_name);")
@@ -347,6 +370,40 @@ class DispatcherStore:
                 # The daemon and an embedded MCP server may migrate at the same moment.
                 if "duplicate column" not in str(exc):
                     raise
+        self._migrate_model_overrides()
+
+    def _migrate_model_overrides(self) -> None:
+        """Add `role` and make `enabled` nullable, so that a row can override the role alone.
+
+        SQLite cannot drop NOT NULL from a column, so the table is rebuilt.
+        """
+
+        def columns() -> dict[str, sqlite3.Row]:
+            return {str(r["name"]): r for r in self._conn.execute("PRAGMA table_info(model_overrides)").fetchall()}
+
+        def is_current(cols: dict[str, sqlite3.Row]) -> bool:
+            return "role" in cols and not cols["enabled"]["notnull"]
+
+        if is_current(columns()):
+            return
+        self._conn.commit()
+        # The write lock makes a second process wait and then find the migration already done.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cols = columns()
+            if not is_current(cols):
+                role = "role" if "role" in cols else "NULL"
+                self._conn.execute("ALTER TABLE model_overrides RENAME TO model_overrides_old")
+                self._conn.execute(_MODEL_OVERRIDES_DDL)
+                self._conn.execute(
+                    "INSERT INTO model_overrides (model_name, enabled, role, updated_at) "
+                    f"SELECT model_name, enabled, {role}, updated_at FROM model_overrides_old"
+                )
+                self._conn.execute("DROP TABLE model_overrides_old")
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def close(self) -> None:
         with self._lock:
@@ -611,6 +668,49 @@ class DispatcherStore:
             return json.loads(row["snapshot_json"])
         except json.JSONDecodeError:
             return None
+
+    def set_model_override(self, model_name: str, *, enabled: bool | None = UNSET, role: str | None = UNSET) -> None:
+        """Store the given fields, keeping the others. A row that no longer overrides anything is deleted."""
+        values: dict[str, Any] = {}
+        if enabled is not UNSET:
+            values["enabled"] = None if enabled is None else int(enabled)
+        if role is not UNSET:
+            values["role"] = role
+        if not values:
+            return
+        columns = ["model_name", *values, "updated_at"]
+        updates = ", ".join(f"{c} = excluded.{c}" for c in columns[1:])
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO model_overrides ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))}) "
+                f"ON CONFLICT(model_name) DO UPDATE SET {updates}",
+                (model_name, *values.values(), utc_now_iso()),
+            )
+            self._conn.execute(
+                "DELETE FROM model_overrides WHERE model_name = ? AND enabled IS NULL AND role IS NULL",
+                (model_name,),
+            )
+            self._conn.commit()
+
+    def delete_model_override(self, model_name: str | None = None) -> None:
+        """Delete one model's override, or every override when no name is given."""
+        with self._lock:
+            if model_name is None:
+                self._conn.execute("DELETE FROM model_overrides")
+            else:
+                self._conn.execute("DELETE FROM model_overrides WHERE model_name = ?", (model_name,))
+            self._conn.commit()
+
+    def get_model_overrides(self) -> dict[str, ModelOverride]:
+        with self._lock:
+            rows = self._conn.execute("SELECT model_name, enabled, role FROM model_overrides").fetchall()
+        return {
+            str(r["model_name"]): ModelOverride(
+                None if r["enabled"] is None else bool(r["enabled"]),
+                None if r["role"] is None else str(r["role"]),
+            )
+            for r in rows
+        }
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:

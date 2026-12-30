@@ -1,5 +1,6 @@
 """Model adapter implementations for Overtone."""
 
+from overtone.adapters.agy_cli import AgyCliAdapter
 from overtone.adapters.base import (
     AdapterRegistry,
     AgentAdapter,
@@ -16,6 +17,7 @@ from overtone.adapters.mock import MockAdapter
 __all__ = [
     "AdapterRegistry",
     "AgentAdapter",
+    "AgyCliAdapter",
     "AuthCheckResult",
     "ClaudeApiAdapter",
     "ClaudeCodeAdapter",

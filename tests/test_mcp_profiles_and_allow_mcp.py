@@ -18,6 +18,7 @@ from overtone.adapters.claude_code import ClaudeCodeAdapter
 from overtone.adapters.codex_cli import CodexCliAdapter
 from overtone.config import ClaudeCodeConfig, CodexCliConfig, load_config
 from overtone.dispatcher import AgentDispatcher
+from overtone.lifecycle import ASSETS_DIR
 from overtone.mcp_server import create_mcp_server
 from overtone.models import TaskSpec, TaskStatus
 from tests.conftest import asgi_client, make_spec, make_test_config, mcp_result
@@ -88,7 +89,7 @@ def test_instructions_describe_each_profile(dispatcher: AgentDispatcher, monkeyp
         return create_mcp_server(dispatcher.config, dispatcher=dispatcher, profile=profile)[0].instructions or ""
 
     full, artifacts = instructions("full"), instructions("artifacts")
-    for text in ("claude-opus-5-6", "gpt-6.3-astra", "allow_mcp=True", *ARTIFACT_TOOLS):
+    for text in ("list_models", "available_models", "role", "allow_mcp=True", *ARTIFACT_TOOLS):
         assert text in full
     for text in ("requires_response=True", "Artifact response received for", *ARTIFACT_TOOLS):
         assert text in artifacts
@@ -96,6 +97,19 @@ def test_instructions_describe_each_profile(dispatcher: AgentDispatcher, monkeyp
 
     monkeypatch.setenv("OVERTONE_SUBAGENT", "1")
     assert "not available" in instructions("full")
+
+
+def test_routing_guidance_names_no_models(dispatcher: AgentDispatcher) -> None:
+    """config.yaml plus the GUI overrides are the only place that says which model does what."""
+    full = create_mcp_server(dispatcher.config, dispatcher=dispatcher)[0].instructions or ""
+    rule = (ASSETS_DIR / "rules" / "overtone.md").read_text(encoding="utf-8")
+    skill = (ASSETS_DIR / "skills" / "overtone" / "SKILL.md").read_text(encoding="utf-8")
+    catalog = load_config(dispatcher.config.state_dir / "missing.yaml").models
+    assert catalog and all(model.role.strip() for model in catalog.values())
+    for text in (full, rule, skill):
+        assert "list_models" in text
+        assert [name for name in catalog if name in text] == []
+    assert "orchestrated by Overtone" in rule.split("## ")[0]
 
 
 @pytest.mark.parametrize(
@@ -424,3 +438,61 @@ open({str(tmp_path / "env.json")!r}, "w").write(json.dumps(dict(os.environ)))
     env = json.loads((tmp_path / "env.json").read_text(encoding="utf-8"))
     assert env["OVERTONE_SUBAGENT"] == "1"
     assert "OVERTONE_TERMINAL_ID" not in env
+
+
+# --- Dynamic model routing through the MCP tools ---
+
+
+def mock_daemon(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+
+
+async def test_list_models_asks_the_daemon_and_falls_back(
+    dispatcher: AgentDispatcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    def daemon(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url.raw_path, "ascii") if isinstance(request.url.raw_path, bytes) else request.url.path)
+        if len(seen) > 1:
+            raise httpx.ConnectError("down")
+        return httpx.Response(200, json={"models": [], "available_models": ["from-daemon"]})
+
+    mock_daemon(monkeypatch, daemon)
+    mcp, _ = create_mcp_server(dispatcher.config, dispatcher=dispatcher)
+    proxied = mcp_result(await mcp.call_tool("list_models", {"refresh": True}))
+    assert proxied["available_models"] == ["from-daemon"]
+    assert seen == ["/api/models?check_auth=true&refresh=true"]
+    embedded = mcp_result(await mcp.call_tool("list_models", {}))
+    assert "claude-opus-5-6" in embedded["available_models"]
+
+
+async def test_routing_errors_reach_the_client(
+    dispatcher: AgentDispatcher, monkeypatch: pytest.MonkeyPatch, sample_git_repo: Path
+) -> None:
+    args = {"purpose": "p", "repo_path": str(sample_git_repo), "model": "claude-opus-5-6"}
+    dispatcher.set_model_enabled("claude-opus-5-6", False)
+    mcp, _ = create_mcp_server(dispatcher.config, dispatcher=dispatcher, enable_daemon_proxy=False)
+    with pytest.raises(ToolError, match="MODEL_DISABLED: .*Available models: claude-fable-5-2, claude-sonnet-5-6"):
+        await mcp.call_tool("submit_task", args)
+
+    error = "AUTH_REJECTED: no. Available models: x"
+    mock_daemon(monkeypatch, lambda request: httpx.Response(400, json={"error": error}))
+    mcp, _ = create_mcp_server(dispatcher.config, dispatcher=dispatcher)
+    for tool, tool_args in (("submit_task", args), ("send_instruction", {"task_id": "t", "instruction": "i"})):
+        with pytest.raises(ToolError, match=error):
+            await mcp.call_tool(tool, tool_args)
+
+
+async def test_a_timed_out_submission_is_not_run_twice(
+    dispatcher: AgentDispatcher, monkeypatch: pytest.MonkeyPatch, sample_git_repo: Path
+) -> None:
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    mock_daemon(monkeypatch, slow)
+    mcp, _ = create_mcp_server(dispatcher.config, dispatcher=dispatcher)
+    with pytest.raises(ToolError, match="check list_tasks"):
+        await mcp.call_tool("submit_task", {"purpose": "p", "repo_path": str(sample_git_repo)})
+    assert dispatcher.list_tasks() == []

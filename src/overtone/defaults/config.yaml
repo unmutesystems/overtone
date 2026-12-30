@@ -97,6 +97,27 @@ pricing_reference_usd_per_mtok:
     cache_read: 0.025
     cache_creation: 0.0
 
+# NOTE: the gemini-* prices below are unverified placeholders. Check the official Google
+# price list and override them; they only affect the "Estimated API Equivalent Cost".
+  gemini-4-neon-high:
+    input: 2.0
+    output: 12.0
+    cache_read: 0.2
+    cache_creation: 0.0
+  gemini-helium-high:
+    input: 0.5
+    output: 3.0
+    cache_read: 0.05
+    cache_creation: 0.0
+
+# Antigravity CLI adapter configuration (Google account sign-in only)
+agy_cli:
+  binary: agy
+  auth_check_timeout_seconds: 15
+  graceful_shutdown_seconds: 10
+  # true passes --sandbox (terminal restrictions). read_only tasks never run commands or write files.
+  sandbox: false
+
 # Codex CLI adapter configuration (ChatGPT subscription auth only)
 codex_cli:
   binary: codex
@@ -133,13 +154,15 @@ claude_code:
   graceful_shutdown_seconds: 10
 
 # Model catalog & role routing (customizable without code changes)
+# The orchestrator picks models by `role` alone (via list_models), so write each one to stand on its own.
+# The Usage tab of the GUI can override `role` and `enabled` without editing this file.
 # Keys are official model IDs; there are no aliases.
 models:
   claude-fable-5-2:
     provider: claude_code
     model_id: claude-fable-5-2
     canonical_model_id: claude-fable-5-2
-    role: "高度な設計・アーキテクチャ・複雑な意思決定・根本原因分析"
+    role: "高度な設計・アーキテクチャ・複雑な意思決定・根本原因分析・意思決定資料の作成"
     effort: high
     enabled: true
     billing_mode: subscription
@@ -151,7 +174,7 @@ models:
     provider: claude_code
     model_id: claude-opus-5-6
     canonical_model_id: claude-opus-5-6
-    role: "難易度の高い実装・技術判断・技術レビュー"
+    role: "難易度の高い実装・長時間コーディング・技術判断・技術レビュー"
     effort: high
     enabled: true
     billing_mode: subscription
@@ -163,7 +186,7 @@ models:
     provider: claude_code
     model_id: claude-sonnet-5-6
     canonical_model_id: claude-sonnet-5-6
-    role: "通常実装・テスト・不具合修正"
+    role: "通常実装・テスト・不具合修正・長時間コーディングや中核実装の第一候補・日常の確認メモや進捗資料"
     effort: medium
     enabled: true
     billing_mode: subscription
@@ -175,7 +198,7 @@ models:
     provider: codex_cli
     model_id: gpt-6.3-astra
     canonical_model_id: gpt-6.3-astra
-    role: "フロントエンドUI・セカンドオピニオン"
+    role: "フロントエンドUI・インタラクティブHTML資料・セカンドオピニオン（中核実装の既定にはしない）"
     effort: medium
     enabled: true
     billing_mode: subscription
@@ -185,7 +208,7 @@ models:
     provider: codex_cli
     model_id: gpt-6.2-sol
     canonical_model_id: gpt-6.2-sol
-    role: "Claude利用制限時の範囲限定タスクの代替"
+    role: "Claudeが利用制限中の場合に限る、範囲限定タスクの代替（通常時は使わない）"
     effort: medium
     enabled: true
     billing_mode: subscription
@@ -195,11 +218,30 @@ models:
     provider: codex_cli
     model_id: gpt-6-luna
     canonical_model_id: gpt-6-luna
-    role: "非コードのバッチ処理・分類・トリアージ"
+    role: "コードを書かないバッチ処理・分類・トリアージ専用"
     effort: low
     enabled: true
     billing_mode: subscription
     requires_auth_method: chatgpt
+
+  # The model ID already selects the reasoning level, so no effort is set here.
+  gemini-4-neon-high:
+    provider: agy_cli
+    model_id: gemini-4-neon-high
+    canonical_model_id: gemini-4-neon-high
+    role: "広範囲の調査・長いコンテキストの分析・汎用実装・セカンドオピニオン"
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: google_oauth
+
+  gemini-helium-high:
+    provider: agy_cli
+    model_id: gemini-helium-high
+    canonical_model_id: gemini-helium-high
+    role: "軽量・高速な範囲限定タスク・要約・下調べ"
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: google_oauth
 
   deepseek-reasoner:
     provider: deepseek
