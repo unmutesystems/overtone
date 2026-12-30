@@ -35,15 +35,38 @@ CODEX_PAYG_BLOCKED_ENV_VARS: tuple[str, ...] = (
     "AZURE_OPENAI_API_KEY",
 )
 
+AGY_PAYG_BLOCKED_ENV_VARS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GEMINI_BASE_URL",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT_ID",
+    "GOOGLE_CLOUD_LOCATION",
+    "VERTEX_API_KEY",
+    "VERTEX_PROJECT",
+    "VERTEX_LOCATION",
+    "VERTEXAI_PROJECT",
+    "VERTEXAI_LOCATION",
+    "ANTIGRAVITY_API_KEY",
+)
+
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b"), "[REDACTED_ANTHROPIC_KEY]"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"\bya29\.[0-9A-Za-z_\-]{20,}"), "[REDACTED_GOOGLE_TOKEN]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1[REDACTED_TOKEN]"),
     (
         re.compile(
-            r"(?i)\b((?:ANTHROPIC|DEEPSEEK|OPENAI|CODEX|GEMINI|GOOGLE|AWS|GITHUB|API|AUTH|CF|CLOUDFLARE)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*[=:]\s*)([^\s\"',;]+)"
+            r"(?i)\b((?:ANTHROPIC|DEEPSEEK|OPENAI|CODEX|GEMINI|GOOGLE|VERTEX|ANTIGRAVITY|AWS|GITHUB|API|AUTH|CF|CLOUDFLARE)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*[=:]\s*)([^\s\"',;]+)"
         ),
         r"\1[REDACTED]",
     ),

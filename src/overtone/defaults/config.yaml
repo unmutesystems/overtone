@@ -97,6 +97,27 @@ pricing_reference_usd_per_mtok:
     cache_read: 0.025
     cache_creation: 0.0
 
+# NOTE: the gemini-* prices below are unverified placeholders. Check the official Google
+# price list and override them; they only affect the "Estimated API Equivalent Cost".
+  gemini-4-neon-high:
+    input: 2.0
+    output: 12.0
+    cache_read: 0.2
+    cache_creation: 0.0
+  gemini-helium-high:
+    input: 0.5
+    output: 3.0
+    cache_read: 0.05
+    cache_creation: 0.0
+
+# Antigravity CLI adapter configuration (Google account sign-in only)
+agy_cli:
+  binary: agy
+  auth_check_timeout_seconds: 15
+  graceful_shutdown_seconds: 10
+  # true passes --sandbox (terminal restrictions). read_only tasks never run commands or write files.
+  sandbox: false
+
 # Codex CLI adapter configuration (ChatGPT subscription auth only)
 codex_cli:
   binary: codex
@@ -200,6 +221,25 @@ models:
     enabled: true
     billing_mode: subscription
     requires_auth_method: chatgpt
+
+  # The model ID already selects the reasoning level, so no effort is set here.
+  gemini-4-neon-high:
+    provider: agy_cli
+    model_id: gemini-4-neon-high
+    canonical_model_id: gemini-4-neon-high
+    role: "広範囲の調査・長いコンテキストの分析・汎用実装・セカンドオピニオン"
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: google_oauth
+
+  gemini-helium-high:
+    provider: agy_cli
+    model_id: gemini-helium-high
+    canonical_model_id: gemini-helium-high
+    role: "軽量・高速な範囲限定タスク・要約・下調べ"
+    enabled: true
+    billing_mode: subscription
+    requires_auth_method: google_oauth
 
   deepseek-reasoner:
     provider: deepseek

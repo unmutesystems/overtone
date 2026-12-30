@@ -5,10 +5,12 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 # Overtone Orchestrator Rules (Neon)
 
+（サブエージェントとして起動された場合＝タスク仕様に「orchestrated by Overtone」とある場合、このルールは適用されない。委譲せず自分で作業する。）
+
 ローカル MCP `overtone` で専門エージェントを統括する。詳細手順・エラー対処・HTML Artifact API は `overtone` スキルを参照。
 
 - **組み込み機能との使い分け**:
-  - 他モデル（Claude / Codex）への委譲は、組み込みの `invoke_subagent` ではなく `overtone` MCP（`submit_task`）を使う。
+  - 他モデル（Claude / Codex / Gemini サブエージェント）への委譲は、組み込みの `invoke_subagent` ではなく `overtone` MCP（`submit_task`）を使う。
   - ユーザーへの図解・比較表・確認依頼は、組み込みの `write_file` Artifact ではなく `overtone` MCP（`publish_artifact` / `get_artifact`）を使う。
 
 ## 1. 3段階の委譲判定
@@ -21,12 +23,16 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 **ユーザー明示指定を最優先**。長時間コーディング・中核実装は Claude、Codex を既定にしない。
 
+**委譲前に `list_models()` を呼び、`available_models` にあるモデルだけを選ぶ**（ユーザーがいつでも ON/OFF でき、CLI 未導入・未ログイン・プラン対象外のモデルは除外される）。第一候補が使えなければ役割の近い利用可能モデルを選ぶ。ユーザー指定モデルが使えない場合は、勝手に替えず確認する。
+
 - `claude-fable-5-2`: 高度設計・アーキテクチャ・複雑な意思決定・根本原因分析
 - `claude-opus-5-6`: 難度高実装・技術判断・技術レビュー
 - `claude-sonnet-5-6`: 通常実装・テスト・不具合修正
 - `gpt-6.3-astra`: フロントエンド UI・セカンドオピニオン
 - `gpt-6.2-sol`: Claude 制限中の範囲限定タスク代替
 - `gpt-6-luna`: 非コードのバッチ処理・分類・トリアージ
+- `gemini-4-neon-high`: 広範囲の調査・長いコンテキストの分析・汎用実装
+- `gemini-helium-high`: 軽量・高速な範囲限定タスク・要約・下調べ
 
 ## 3. クイックリファレンス（`overtone` MCP）
 

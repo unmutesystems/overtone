@@ -67,6 +67,7 @@ def _print_status_human(
     daemon_info: dict[str, Any],
     auth_info: dict[str, Any] | None,
     codex_auth_info: dict[str, Any] | None,
+    agy_auth_info: dict[str, Any] | None = None,
 ) -> None:
     ag = status_data["antigravity"]
     data = status_data["data"]
@@ -110,6 +111,8 @@ def _print_status_human(
         print(f"Claude Auth : {'OK' if auth_info.get('ok') else 'NG'} — {auth_info.get('reason')}")
     if codex_auth_info is not None:
         print(f"Codex Auth  : {'OK' if codex_auth_info.get('ok') else 'NG'} — {codex_auth_info.get('reason')}")
+    if agy_auth_info is not None:
+        print(f"Gemini Auth : {'OK' if agy_auth_info.get('ok') else 'NG'} — {agy_auth_info.get('reason')}")
 
 
 async def _check_provider_auth(config_path: str | None, provider: str) -> dict[str, Any] | None:
@@ -118,7 +121,8 @@ async def _check_provider_auth(config_path: str | None, provider: str) -> dict[s
         dispatcher = AgentDispatcher(cfg)
         try:
             adapter = dispatcher.registry.get(provider)
-            sample = next((m for m in cfg.models.values() if m.provider == provider and m.enabled), None)
+            # Includes the ON/OFF choices made in the GUI.
+            sample = next((m for m in dispatcher.effective_models() if m.provider == provider and m.enabled), None)
             if adapter is None or sample is None:
                 return None
             res = await adapter.verify_auth(sample)
@@ -259,16 +263,19 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     auth_info = None
     codex_auth_info = None
+    agy_auth_info = None
     if not args.no_auth_check:
         auth_info = asyncio.run(_check_provider_auth(cfg_file, "claude_code"))
         st["claude_auth"] = auth_info
         codex_auth_info = asyncio.run(_check_provider_auth(cfg_file, "codex_cli"))
         st["codex_auth"] = codex_auth_info
+        agy_auth_info = asyncio.run(_check_provider_auth(cfg_file, "agy_cli"))
+        st["agy_auth"] = agy_auth_info
 
     if args.json:
         print(json.dumps(st, ensure_ascii=False, indent=2))
     else:
-        _print_status_human(st, daemon_info, auth_info, codex_auth_info)
+        _print_status_human(st, daemon_info, auth_info, codex_auth_info, agy_auth_info)
     return 0
 
 
@@ -609,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_status = sub.add_parser("status", help="Show installation, daemon, Antigravity integration, and auth status")
     _add_path_args(p_status)
-    p_status.add_argument("--no-auth-check", action="store_true", help="Skip live 'claude auth status' / 'codex login status' checks")
+    p_status.add_argument("--no-auth-check", action="store_true", help="Skip live 'claude auth status' / 'codex login status' / 'agy login --status' checks")
 
     for name in ("agents", "tasks"):
         p_list = sub.add_parser(name, help=f"List {name} and their statuses / token consumption")

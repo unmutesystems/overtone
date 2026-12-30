@@ -4,7 +4,7 @@ description: >-
   Overtone multi-model orchestration workflow for decomposing software engineering
   requests into direct, lightweight (use_worktree=false), or isolated worktree
   (use_worktree=true) execution via the overtone MCP server (Claude Fable, Opus,
-  Sonnet, GPT-6.3 Astra, GPT-6.2 Sol, GPT-6 Luna), monitoring progress, verifying
+  Sonnet, GPT-6.3 Astra, GPT-6.2 Sol, GPT-6 Luna, Gemini Neon, Gemini Helium), monitoring progress, verifying
   deliverables, and safely integrating changes. Use this skill whenever a coding,
   debugging, refactoring, architecture design, or review request should be delegated
   to subagents instead of implemented directly, when a subagent needs external MCP
@@ -20,7 +20,7 @@ description: >-
 
 1. 対象ディレクトリのルートパス（Git リポジトリなら `git rev-parse --show-toplevel`）と未コミット状態を確認する。
 2. 影響範囲を把握し、`overtone.md` の3段階基準でモードを決める（`read_only=true` は自動で worktree なし）。
-3. 必要に応じて `list_models(check_auth=true)` で利用可能モデルと `claude.ai` / ChatGPT サブスクリプション認証状態を確認する。
+3. `list_models()` を呼び、`available_models`（ON・CLI 導入済み・認証済み・プラン対象のモデル）から選ぶ。各モデルの `enabled` / `available` / `auth_status.reason` で使えない理由が分かる。認証確認は短時間キャッシュされるため、ユーザーが再ログインした直後は `list_models(refresh=true)` を使う。
 
 ## Step 2: タスク分解とモデル運用補足
 
@@ -28,6 +28,9 @@ description: >-
 - 順序依存がある作業（設計 → 実装 → レビュー等）は、先行タスクの完了を `overtone wait` で待ち、成果物を確認してから次を登録する。
 - モデル選定の補足（基本の役割分担は `overtone.md` を参照）:
   - ユーザーが無効化済みモデルや有料 API モデルを指定した場合は、課金ポリシーを確認してユーザーへ案内し、明示許可なく切り替えない。
+  - `submit_task` が `MODEL_DISABLED:` / `AUTH_REJECTED:` で即時失敗した場合、タスクは登録されていない。エラー末尾の `Available models: ...` から役割の近いモデルを選んで登録し直す。ユーザーがモデルを明示指定していた場合は、替えずに理由を伝えて確認する。
+  - モデルの ON/OFF はユーザーが GUI の Usage タブで切り替える（daemon 再起動不要）。エージェントが勝手に ON にしない。
+  - Gemini（`gemini-4-neon-high` / `gemini-helium-high`）の `read_only=true` はシェルコマンドも禁止されるため、`git diff` やテスト実行が必要なレビューには Claude / Codex を使う。推論レベルはモデル ID に含まれるので、`effort` は通常指定しない。
   - コード変更を伴わない調査・設計（`claude-fable-5-2` 等）やレビュー（`gpt-6.3-astra` 等）は `read_only=true` を指定する。
   - Codex の書き込みタスクは既定で `danger-full-access` sandbox（`read_only=true` は `read-only`）。`config.yaml` で `codex_cli.sandbox: workspace-write` にしている場合は、ネットワークアクセスがなく git メタデータに書き込めないため、依存関係の取得が必要なタスクは割り当てない（未コミットの worktree 変更は Overtone が成功後にコミットする）。
 
@@ -52,7 +55,7 @@ description: >-
 - 状態別の対処:
   - `completed`: Step 5 へ進む。
   - `rate_limited` / `usage_limit_stopped`: 自動リトライループや有料 API 切替を行わず、待機状態・リセット時刻をユーザーに報告して再開方針を仰ぐ。範囲限定タスクを `gpt-6.2-sol` で代替する場合は、二重実行を防ぐため待機中タスクを `cancel_task` してから新規登録する（自動では切り替えない）。
-  - `auth_rejected` / `billing_rejected`: 実行を中断して理由をユーザーに報告し、Claude は `claude auth status`（`authMethod: "claude.ai"`）、Codex は `codex login status`（`Logged in using ChatGPT`）の確認を案内する。
+  - `auth_rejected` / `billing_rejected`: 実行を中断して理由をユーザーに報告し、Claude は `claude auth status`（`authMethod: "claude.ai"`）、Codex は `codex login status`（`Logged in using ChatGPT`）、Gemini は `agy login --status`（`Signed in as ...`）と `agy models` の確認を案内する。
   - `timeout` / `failed`: `get_result` で失敗原因を確認し、スコープ分割または `retry_task` を検討する。
 
 ## Step 5: 成果物確認・統合・Artifact 作成

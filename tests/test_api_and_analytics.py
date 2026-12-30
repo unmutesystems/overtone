@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from pathlib import Path
 
+import httpx
+import pytest
+
+from overtone.adapters.base import AuthCheckResult
 from overtone.adapters.mock import MockBehavior
-from tests.conftest import asgi_client, make_dispatcher, running, wait_for_statuses
+from overtone.config import BillingPolicy, ModelConfig
+from overtone.dispatcher import AgentDispatcher
+from tests.conftest import (
+    asgi_client, make_dispatcher, make_mock_registry, make_test_config, running, serve, wait_for_statuses,
+)
 
 
 async def test_http_api_endpoints_and_gui_controls(tmp_path: Path, sample_git_repo: Path) -> None:
@@ -138,3 +147,178 @@ async def test_multi_axis_usage_analytics_and_strict_cost_separation(
         assert by_id["t1"]["external_task_id"] == "UT-101"
         assert float(by_id["t1"]["human_effort_minutes"]) == 45.0
         assert int(by_id["t1"]["total_tokens"]) == 3900
+
+
+# --- Model ON/OFF, availability and fail-fast routing ---
+
+
+class PlanAdapter:
+    """An agy_cli stand-in whose plan includes only some models; counts live checks."""
+
+    provider_name = "agy_cli"
+
+    def __init__(self, *plan: str) -> None:
+        self.plan = set(plan)
+        self.calls: list[str] = []
+        self.error: Exception | None = None
+
+    async def verify_auth(self, model: ModelConfig) -> AuthCheckResult:
+        if not model.enabled:
+            return AuthCheckResult(False, "agy_cli", "disabled", "subscription", "off", "MODEL_DISABLED")
+        self.calls.append(model.model_id)
+        if self.error:
+            raise self.error
+        if model.model_id in self.plan:
+            return AuthCheckResult(True, "agy_cli", "google_oauth", "subscription", "signed in")
+        return AuthCheckResult(False, "agy_cli", "plan_unavailable", "subscription", "not in plan.", "AUTH_REJECTED")
+
+
+NEON, HELIUM = "gemini-4-neon-high", "gemini-helium-high"
+
+
+def plan_dispatcher(tmp_path: Path, *plan: str) -> tuple[AgentDispatcher, PlanAdapter]:
+    cfg = make_test_config(tmp_path / "state")
+    for name in (NEON, HELIUM):
+        cfg.models[name] = ModelConfig(name, "agy_cli", name, name, "role")
+    registry, _ = make_mock_registry(cfg)
+    adapter = PlanAdapter(*plan)
+    registry.register(adapter)
+    disp = AgentDispatcher(cfg, registry=registry)
+    # Never touch the real CLIs or ~/.codex of the host.
+    disp.account_collector.codex_auth_path = tmp_path / "auth.json"
+    disp.codex_collector.sessions_dir = tmp_path / "sessions"
+    return disp, adapter
+
+
+def by_name(listing: dict) -> dict[str, dict]:
+    return {m["name"]: m for m in listing["models"]}
+
+
+async def test_model_toggle_applies_at_once_and_persists(tmp_path: Path, sample_git_repo: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state")
+    task = {"purpose": "p", "repo_path": str(sample_git_repo), "model": "claude-opus-5-6", "use_worktree": False}
+    events = disp.subscribe()
+    async with asgi_client(disp) as client:
+        reply = await client.patch("/api/models/claude-opus-5-6", json={"enabled": False})
+        assert reply.status_code == 200 and reply.json()["enabled"] is False
+        assert events.get_nowait() == {"kind": "models_updated", "model": "claude-opus-5-6", "enabled": False}
+
+        listing = (await client.get("/api/models")).json()
+        opus, sonnet = by_name(listing)["claude-opus-5-6"], by_name(listing)["claude-sonnet-5-6"]
+        assert [opus[k] for k in ("enabled", "config_enabled", "overridden", "available")] == [False, True, True, False]
+        assert [sonnet[k] for k in ("enabled", "config_enabled", "overridden", "available")] == [True, True, False, True]
+        assert listing["available_models"] == ["claude-fable-5-2", "claude-sonnet-5-6"]
+
+        refused = await client.post("/api/tasks", json=task)
+        assert refused.status_code == 400 and refused.json()["error_code"] == "MODEL_DISABLED"
+        assert refused.json()["error"].endswith("Available models: claude-fable-5-2, claude-sonnet-5-6")
+        assert disp.list_tasks() == []
+
+        # Another dispatcher on the same database, e.g. after a restart or embedded in an MCP server.
+        other, _ = make_dispatcher(tmp_path / "state")
+        with pytest.raises(ValueError, match="MODEL_DISABLED"):
+            await other.submit_task(**task)
+
+        assert (await client.patch("/api/models/claude-opus-5-6", json={"enabled": True})).status_code == 200
+        assert (await client.post("/api/tasks", json=task)).status_code == 201
+
+
+async def test_disabling_a_model_stops_its_queued_tasks(tmp_path: Path, sample_git_repo: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state")
+    res = await disp.submit_task(purpose="p", repo_path=str(sample_git_repo), use_worktree=False)
+    disp.set_model_enabled("claude-sonnet-5-6", False)
+    async with running(disp):
+        done = (await wait_for_statuses(disp, [res["task_id"]]))[res["task_id"]]
+    assert (done["status"], done["error_code"]) == ("billing_rejected", "MODEL_DISABLED")
+
+
+async def test_model_toggle_rejects_bad_requests_and_paid_models(tmp_path: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state")
+    url = "/api/models/deepseek-reasoner"
+    async with asgi_client(disp) as client:
+        paid = await client.patch(url, json={"enabled": True})
+        assert (paid.status_code, paid.json()["error_code"]) == (400, "BILLING_POLICY_VIOLATION")
+        for body in ({}, {"enabled": 1}, {"enabled": "true"}, {"enabled": True, "x": 1}):
+            assert (await client.patch(url, json=body)).status_code == 400
+        assert (await client.patch("/api/models/nope", json={"enabled": True})).status_code == 404
+        evil = await client.patch(url, json={"enabled": False}, headers={"Origin": "https://evil.example"})
+        assert evil.status_code == 403
+        assert disp.store.get_model_overrides() == {}
+
+        assert (await client.patch(url, json={"enabled": False})).status_code == 200
+        disp.config.billing = BillingPolicy(allow_paid_api=True)
+        assert (await client.patch(url, json={"enabled": True})).status_code == 200
+        # The override does not outlive the permission it needed.
+        disp.config.billing = BillingPolicy(allow_paid_api=False)
+        listing = (await client.get("/api/models?check_auth=false")).json()
+        assert "deepseek-reasoner" not in listing["available_models"]
+
+
+async def test_models_updated_is_streamed(tmp_path: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state")
+    async with serve(disp) as url, httpx.AsyncClient(base_url=url, timeout=8) as client:
+        async with client.stream("GET", "/api/stream/events") as stream:
+            lines = stream.aiter_lines()
+            assert await anext(lines) == "event: connected"
+            await client.patch("/api/models/claude-opus-5-6", json={"enabled": False})
+            async for line in lines:
+                if line == "event: models_updated":
+                    break
+            data = json.loads((await anext(lines)).removeprefix("data: "))
+    assert data == {"kind": "models_updated", "model": "claude-opus-5-6", "enabled": False}
+
+
+async def test_auth_is_cached_per_model_and_refreshable(tmp_path: Path) -> None:
+    disp, adapter = plan_dispatcher(tmp_path, NEON)
+    async with asgi_client(disp) as client:
+        unchecked = (await client.get("/api/models?check_auth=false")).json()
+        assert adapter.calls == [] and by_name(unchecked)[NEON]["auth_status"] is None
+        assert HELIUM in unchecked["available_models"]
+
+        listing = (await client.get("/api/models")).json()
+        assert by_name(listing)[NEON]["auth_status"]["ok"] is True
+        assert by_name(listing)[HELIUM]["auth_status"]["auth_method"] == "plan_unavailable"
+        assert NEON in listing["available_models"] and HELIUM not in listing["available_models"]
+
+        await client.get("/api/models")
+        await client.get("/api/overview")
+        assert sorted(adapter.calls) == [NEON, HELIUM]
+
+        adapter.plan.add(HELIUM)
+        assert HELIUM in (await client.get("/api/models?refresh=true")).json()["available_models"]
+        calls = len(adapter.calls)
+        await client.get("/api/overview?refresh=true")
+        assert len(adapter.calls) > calls
+
+
+async def test_submit_fails_fast_when_the_plan_or_cli_is_unavailable(tmp_path: Path, sample_git_repo: Path) -> None:
+    disp, adapter = plan_dispatcher(tmp_path, NEON)
+    task = {"purpose": "p", "repo_path": str(sample_git_repo), "use_worktree": False}
+    with pytest.raises(ValueError, match=r"^AUTH_REJECTED: .*not in plan\. Available models: .*") as exc:
+        await disp.submit_task(model=HELIUM, **task)
+    available = str(exc.value).split("Available models: ")[1].split(", ")
+    assert available == ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", NEON]
+    assert (await disp.submit_task(model=NEON, **task))["status"] == "queued"
+
+    adapter.error = OSError("exec format error")
+    disp._invalidate_live_caches()
+    with pytest.raises(ValueError, match="^AUTH_REJECTED: .*exec format error"):
+        await disp.submit_task(model=NEON, **task)
+    assert len(disp.list_tasks()) == 1
+
+
+async def test_antigravity_auth_uses_the_adapter_only_with_an_enabled_agy_model(tmp_path: Path) -> None:
+    disp, adapter = plan_dispatcher(tmp_path, HELIUM)
+    # Neon is missing from the plan, which does not mean that the account is signed out.
+    auth = (await disp.get_overview())["provider_auth"]["antigravity"]
+    assert auth["ok"] and auth["auth_method"] == "google_oauth"
+
+    adapter.plan.clear()
+    overview = await disp.get_overview(refresh=True)
+    assert [w["code"] for w in overview["warnings"]] == ["AUTH_REJECTED"]
+
+    for name in (NEON, HELIUM):
+        disp.set_model_enabled(name, False)
+    overview = await disp.get_overview()
+    assert overview["provider_auth"]["antigravity"]["auth_method"] == "disabled"
+    assert overview["warnings"] == []

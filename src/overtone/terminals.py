@@ -975,19 +975,40 @@ def _build_env(config: DispatcherConfig, terminal_id: str) -> dict[str, str]:
     return env
 
 
-def _build_argv(config: DispatcherConfig, preset: str, env: dict[str, str]) -> list[str]:
+def _preset_binary(config: DispatcherConfig, preset: str, env: dict[str, str]) -> str:
     if preset == "shell":
-        shell = env.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/bash"
-        argv = [shell, "-l"]
-    else:
-        binary = {
-            "claude": config.claude_code.binary,
-            "codex": config.codex_cli.binary,
-            "agy": "agy",
-        }[preset]
-        argv = [os.path.expanduser(binary)]
-        if preset == "agy":
-            argv += ["--settings", AGY_SETTINGS_OVERRIDE]
+        return env.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/bash"
+    binary = {
+        "claude": config.claude_code.binary,
+        "codex": config.codex_cli.binary,
+        "agy": config.agy_cli.binary,
+    }[preset]
+    return os.path.expanduser(binary)
+
+
+def detect_presets(config: DispatcherConfig) -> dict[str, dict[str, Any]]:
+    """Which presets can be launched on this host, resolved exactly as a launch would.
+
+    `binary` is the absolute path when installed, otherwise the command that was looked for.
+    """
+    env = _build_env(config, "")
+    presets: dict[str, dict[str, Any]] = {}
+    for preset in sorted(PRESETS):
+        binary = _preset_binary(config, preset, env)
+        resolved = shutil.which(binary, path=env["PATH"])
+        presets[preset] = {
+            "installed": resolved is not None,
+            "binary": os.path.abspath(resolved) if resolved else binary,
+        }
+    return presets
+
+
+def _build_argv(config: DispatcherConfig, preset: str, env: dict[str, str]) -> list[str]:
+    argv = [_preset_binary(config, preset, env)]
+    if preset == "shell":
+        argv.append("-l")
+    elif preset == "agy":
+        argv += ["--settings", AGY_SETTINGS_OVERRIDE]
     resolved = shutil.which(argv[0], path=env["PATH"])
     if resolved is None:
         raise ValueError(f"TERMINAL_COMMAND_NOT_FOUND: '{argv[0]}' is not installed on the host.")

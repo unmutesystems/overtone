@@ -13,8 +13,8 @@ import os
 import re
 import sys
 import uuid
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Callable
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, Callable, Iterator
 from urllib.parse import quote
 
 import httpx
@@ -35,7 +35,12 @@ _FULL_INSTRUCTIONS = (
     "tasks to claude-fable-5-2 / claude-opus-5-6 / claude-sonnet-5-6 via claude.ai subscription auth (primary for "
     "long-running and core work) and to Codex via ChatGPT subscription auth: gpt-6.3-astra (frontend UI, "
     "second opinion), gpt-6.2-sol (bounded backup while Claude is rate-limited), gpt-6-luna (non-code "
-    "batch/classification/triage). Always pass the official model ID. "
+    "batch/classification/triage), and to Gemini via Antigravity CLI Google sign-in: gemini-4-neon-high (broad "
+    "research, long-context analysis, general implementation), gemini-helium-high (fast, light, bounded tasks). "
+    "Always pass the official model ID. The user can switch models ON/OFF at any time and a CLI may be missing or "
+    "signed out, so call list_models before choosing and pick only from its available_models. submit_task fails at "
+    "once with MODEL_DISABLED or AUTH_REJECTED and lists 'Available models: ...' otherwise; choose another one from "
+    "that list, or ask the user if they had named the model themselves. "
     "Paid API use is never allowed without explicit user approval. Supports both lightweight "
     "direct/read-only execution (use_worktree=false, no merge overhead) and isolated Git worktree "
     "execution (use_worktree=true) for parallel, large, or high-risk work. "
@@ -78,19 +83,33 @@ async def _daemon_request(
     *,
     json_body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
+    timeout: float = 15.0,
 ) -> dict[str, Any] | None:
-    """Attempt a request against the running local Overtone daemon; return None if daemon unreachable."""
+    """Attempt a request against the running local Overtone daemon; return None if daemon unreachable.
+
+    A write that times out is raised instead: the daemon may still complete it, so running it embedded as well
+    could create the task twice.
+    """
     try:
-        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
+        async with httpx.AsyncClient(base_url=base_url, timeout=timeout) as client:
             resp = await client.request(method, path, json=json_body, params=params)
             if resp.status_code >= 400:
                 payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
                 raise ValueError(payload.get("error") or f"Daemon returned HTTP {resp.status_code}")
             return resp.json()
-    except (httpx.ConnectError, httpx.TimeoutException):
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return None
+    except httpx.TimeoutException as exc:
+        if method == "GET":
+            return None
+        raise ToolError(
+            f"The Overtone daemon did not answer within {timeout:.0f}s. The request may still take effect: "
+            "check list_tasks before repeating it."
+        ) from exc
 
 
+# The daemon may have to run the login checks of every vendor CLI before it answers.
+AUTH_CHECK_TIMEOUT_SECONDS = 90.0
 # Text returned to the orchestrator is capped to keep its context small.
 MAX_MCP_CONTENT_CHARS = 20_000
 
@@ -121,6 +140,15 @@ async def _artifact_request(
     if resp.status_code >= 400:
         raise ValueError(payload.get("error") or f"Daemon returned HTTP {resp.status_code}")
     return payload
+
+
+@contextmanager
+def _visible_errors() -> Iterator[None]:
+    """Let the client read why a request was refused; MCP hides the message of anything but a ToolError."""
+    try:
+        yield
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _sanitize_session_id(value: str) -> str:
@@ -246,26 +274,31 @@ def create_mcp_server(
             # Omitted when False so a daemon that predates the option still accepts the task. When True, such a
             # daemon's error is raised rather than running the task without MCP.
             payload["allow_mcp"] = True
-        if enable_daemon_proxy:
-            try:
+        with _visible_errors():
+            if enable_daemon_proxy:
                 try:
-                    proxied = await _daemon_request(base_url, "POST", "/api/tasks", json_body=payload)
+                    try:
+                        proxied = await _daemon_request(
+                            base_url, "POST", "/api/tasks", json_body=payload, timeout=AUTH_CHECK_TIMEOUT_SECONDS
+                        )
+                    except ValueError as exc:
+                        if "orchestrator_session_id" not in str(exc):
+                            raise
+                        # A daemon started before this field existed rejects it; submit without.
+                        legacy = {k: v for k, v in payload.items() if k != "orchestrator_session_id"}
+                        proxied = await _daemon_request(
+                            base_url, "POST", "/api/tasks", json_body=legacy, timeout=AUTH_CHECK_TIMEOUT_SECONDS
+                        )
                 except ValueError as exc:
-                    if "orchestrator_session_id" not in str(exc):
+                    if "unexpected keyword argument 'allow_mcp'" not in str(exc):
                         raise
-                    # A daemon started before this field existed rejects it; submit without.
-                    legacy = {k: v for k, v in payload.items() if k != "orchestrator_session_id"}
-                    proxied = await _daemon_request(base_url, "POST", "/api/tasks", json_body=legacy)
-            except ValueError as exc:
-                if "unexpected keyword argument 'allow_mcp'" not in str(exc):
-                    raise
-                # Only a ToolError's message reaches the client.
-                raise ToolError(
-                    f"The running Overtone daemon predates allow_mcp; restart it and submit again. ({exc})"
-                ) from exc
-            if proxied is not None:
-                return proxied
-        return await disp.submit_task(**payload)
+                    # Only a ToolError's message reaches the client.
+                    raise ToolError(
+                        f"The running Overtone daemon predates allow_mcp; restart it and submit again. ({exc})"
+                    ) from exc
+                if proxied is not None:
+                    return proxied
+            return await disp.submit_task(**payload)
 
     @tool
     async def list_tasks(
@@ -343,11 +376,18 @@ def create_mcp_server(
             "timeout_seconds": timeout_seconds,
             "external_task_id": external_task_id,
         }
-        if enable_daemon_proxy:
-            proxied = await _daemon_request(base_url, "POST", f"/api/agents/{task_id}/instruction", json_body=body)
-            if proxied is not None:
-                return proxied
-        return await disp.send_instruction(task_id=task_id, **body)
+        with _visible_errors():
+            if enable_daemon_proxy:
+                proxied = await _daemon_request(
+                    base_url,
+                    "POST",
+                    f"/api/agents/{task_id}/instruction",
+                    json_body=body,
+                    timeout=AUTH_CHECK_TIMEOUT_SECONDS,
+                )
+                if proxied is not None:
+                    return proxied
+            return await disp.send_instruction(task_id=task_id, **body)
 
     @tool
     async def cancel_task(task_id: str) -> dict[str, Any]:
@@ -384,9 +424,20 @@ def create_mcp_server(
         return await disp.get_usage(include_live_auth=include_live_auth)
 
     @tool
-    async def list_models(check_auth: bool = True) -> dict[str, Any]:
-        """List configured models, roles, enabled status, billing mode, and live auth verification."""
-        return await disp.list_models(check_auth=check_auth)
+    async def list_models(check_auth: bool = True, refresh: bool = False) -> dict[str, Any]:
+        """List models with role, ON/OFF state, billing mode, and login status. Call this before choosing a model.
+
+        Choose only from available_models: those switched on, installed, signed in, and on the user's plan.
+        Login checks are cached briefly; pass refresh=True after the user has signed in again.
+        """
+        if enable_daemon_proxy:
+            params = {"check_auth": str(check_auth).lower(), "refresh": str(refresh).lower()}
+            proxied = await _daemon_request(
+                base_url, "GET", "/api/models", params=params, timeout=AUTH_CHECK_TIMEOUT_SECONDS
+            )
+            if proxied is not None:
+                return proxied
+        return await disp.list_models(check_auth=check_auth, refresh=refresh)
 
     @tool
     async def publish_artifact(

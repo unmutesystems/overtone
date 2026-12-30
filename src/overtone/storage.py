@@ -313,6 +313,13 @@ class DispatcherStore:
                     snapshot_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                -- User ON/OFF choices per catalog model; they win over `enabled` in the config file
+                CREATE TABLE IF NOT EXISTS model_overrides (
+                    model_name TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._migrate_existing_columns()
@@ -611,6 +618,22 @@ class DispatcherStore:
             return json.loads(row["snapshot_json"])
         except json.JSONDecodeError:
             return None
+
+    def set_model_override(self, model_name: str, enabled: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO model_overrides (model_name, enabled, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(model_name) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at
+                """,
+                (model_name, int(enabled), utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def get_model_overrides(self) -> dict[str, bool]:
+        with self._lock:
+            rows = self._conn.execute("SELECT model_name, enabled FROM model_overrides").fetchall()
+        return {str(r["model_name"]): bool(r["enabled"]) for r in rows}
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:

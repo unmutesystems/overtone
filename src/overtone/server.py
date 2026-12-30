@@ -32,6 +32,7 @@ from overtone.terminals import (
     classify_peek_file,
     create_directory,
     delete_upload,
+    detect_presets,
     list_uploads,
     peek_metadata,
     resolve_peek_path,
@@ -171,6 +172,10 @@ async def _read_json_object(request: Request, *, enforce_limit: bool = True) -> 
     return data
 
 
+def _query_flag(request: Request, name: str) -> bool:
+    return request.query_params.get(name, "").lower() in ("1", "true", "yes")
+
+
 def _error_response(exc: Exception, status_code: int = 400) -> JSONResponse:
     msg = str(exc)
     code = msg.split(":", 1)[0] if ":" in msg and msg.split(":", 1)[0].isupper() else "ERROR"
@@ -215,7 +220,7 @@ def create_http_app(
 
     async def api_overview(request: Request) -> JSONResponse:
         check_auth = request.query_params.get("check_auth", "true").lower() != "false"
-        data = await disp.get_overview(include_live_auth=check_auth)
+        data = await disp.get_overview(include_live_auth=check_auth, refresh=_query_flag(request, "refresh"))
         data["ui_build"] = _current_ui_build()
         data["version"] = __version__
         updates.refresh_in_background()
@@ -520,7 +525,18 @@ def create_http_app(
 
     async def api_models(request: Request) -> JSONResponse:
         check_auth = request.query_params.get("check_auth", "true").lower() != "false"
-        return JSONResponse(await disp.list_models(check_auth=check_auth))
+        return JSONResponse(await disp.list_models(check_auth=check_auth, refresh=_query_flag(request, "refresh")))
+
+    async def api_patch_model(request: Request) -> JSONResponse:
+        if not _is_trusted_request(request, cfg):
+            return _error_response(ValueError("FORBIDDEN_ORIGIN: untrusted Origin or Host."), 403)
+        try:
+            body = await _read_json_object(request)
+            if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+                raise ValueError("INVALID_REQUEST: body must be {\"enabled\": true or false}.")
+            return JSONResponse(disp.set_model_enabled(request.path_params["model_name"], body["enabled"]))
+        except ValueError as exc:
+            return _error_response(exc, 404 if str(exc).startswith("MODEL_UNKNOWN") else 400)
 
     async def api_usage(request: Request) -> JSONResponse:
         include_live_auth = request.query_params.get("include_live_auth", "true").lower() != "false"
@@ -546,7 +562,13 @@ def create_http_app(
 
                     try:
                         msg = await asyncio.wait_for(q.get(), timeout=1.5)
-                        if msg.get("kind") in ("task_updated", "orchestrator_updated", "artifact_updated", "notification"):
+                        if msg.get("kind") in (
+                            "task_updated",
+                            "orchestrator_updated",
+                            "artifact_updated",
+                            "models_updated",
+                            "notification",
+                        ):
                             yield f"event: {msg['kind']}\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
@@ -639,6 +661,7 @@ def create_http_app(
         Route("/api/artifacts/{artifact_id}/files", api_upload_artifact_file, methods=["POST"]),
         Route("/api/artifacts/{artifact_id}/files/{filename:path}", api_artifact_file),
         Route("/api/models", api_models),
+        Route("/api/models/{model_name}", api_patch_model, methods=["PATCH"]),
         Route("/api/usage", api_usage),
         Route("/api/stream/events", api_stream_events),
     ]
@@ -712,7 +735,14 @@ def _remote_client_routes(cfg: DispatcherConfig, disp: AgentDispatcher) -> list[
             for item in items:
                 item["conversation_title"] = titles.get(item["terminal_id"])
             # 'server_time' lets clients judge 'last_output_at' without trusting their own clock.
-            return JSONResponse({"count": len(items), "terminals": items, "server_time": utc_now_iso()})
+            return JSONResponse(
+                {
+                    "count": len(items),
+                    "terminals": items,
+                    "available_presets": detect_presets(cfg),
+                    "server_time": utc_now_iso(),
+                }
+            )
         body = await _read_json_object(request)
         session = terminals.create(**body)
         await session.refresh_branch()
