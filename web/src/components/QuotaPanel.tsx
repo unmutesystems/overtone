@@ -66,7 +66,11 @@ export function QuotaPanel({ overview, revision, historyRefresh, actions }: {
                   <h3><BrandLogo name={id} />{label}</h3>
                   {account && <p className="provider-account" title={account}>{account}</p>}
                 </div>
-                {auth && <span className={`provider-badge ${auth.ok ? "ok" : "ng"}`}>{auth.ok ? "OK" : "Failed"}</span>}
+                {auth && !auth.ok && (
+                  <span className="provider-badge ng">
+                    {auth.auth_method === "missing_cli" ? "Not installed" : "Auth failed"}
+                  </span>
+                )}
               </header>
               <div className="provider-auth">
                 <dl className="kv">
