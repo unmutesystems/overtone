@@ -164,8 +164,7 @@ interface AnalyticsProps {
   refreshAuth: () => Promise<void>;
 }
 
-function QuotaAndCost({ revision, ...authProps }: AnalyticsProps) {
-  const { overview } = authProps;
+function QuotaAndCost({ overview, revision }: Pick<AnalyticsProps, "overview" | "revision">) {
   const [data, setData] = useState<CostAnalyticsResponse | null>(null);
   const [error, setError, retry] = useLoadError();
   useStatusToast(error && `Could not load costs: ${error}`);
@@ -227,7 +226,6 @@ function QuotaAndCost({ revision, ...authProps }: AnalyticsProps) {
           </details>
         )}
       </Panel>
-      <SubscriptionAuth {...authProps} />
       {data ? (
         <div className={loading ? "stack reloading" : "stack"}>
           <CostOverview data={data} />
@@ -238,7 +236,7 @@ function QuotaAndCost({ revision, ...authProps }: AnalyticsProps) {
 }
 
 export function AnalyticsView(props: AnalyticsProps) {
-  const [tab, setTab] = useState<"cost" | "storage">("cost");
+  const [tab, setTab] = useState<"cost" | "models" | "storage">("cost");
   return (
     <div className="view">
       <Tabs
@@ -246,11 +244,22 @@ export function AnalyticsView(props: AnalyticsProps) {
         value={tab}
         items={[
           { id: "cost", label: "Quota & Cost", icon: "cost" },
+          { id: "models", label: "Models & Auth", icon: "agents" },
           { id: "storage", label: "Storage", icon: "storage" },
         ]}
         onChange={setTab}
       />
-      {tab === "cost" ? <QuotaAndCost {...props} /> : <StoragePanel />}
+      {tab === "cost" ? (
+        <QuotaAndCost overview={props.overview} revision={props.revision} />
+      ) : tab === "models" ? (
+        <SubscriptionAuth
+          overview={props.overview}
+          modelRevision={props.modelRevision}
+          refreshAuth={props.refreshAuth}
+        />
+      ) : (
+        <StoragePanel />
+      )}
     </div>
   );
 }

@@ -153,7 +153,7 @@ export function SubscriptionAuth({ overview, modelRevision, refreshAuth }: {
 
   return (
     <>
-      <Panel title="Subscription Auth" actions={
+      <Panel title="Models & Auth" actions={
         <span className="model-actions">
           <button type="button" className="btn btn-sm" disabled={busy || !models.some(m => m.overridden)}
             title="Restore enabled settings and roles for all models from config.yaml" onClick={() => reset()}>
