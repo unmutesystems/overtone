@@ -3,7 +3,7 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
-## [1.0.1] - 2026-12-30
+## [1.1.0] - 2026-12-30
 
 ### Terminals & Directory Picker
 
