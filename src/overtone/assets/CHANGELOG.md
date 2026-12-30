@@ -3,6 +3,19 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.0.1] - 2026-12-30
+
+### Terminals & Directory Picker
+
+- Added a permission-aware **Browse** directory picker modal to `+ Add new` with breadcrumb navigation, folder filtering, hidden-folder toggle, Git repository badges, lock indicators for unreadable folders, and inline `+ New folder` creation.
+- `+ Add new` now defaults its Directory field to the currently active terminal's working directory.
+- Streamlined docked Shell **Send to agent** into one-click instant send for selections or single-screen output, with clear **Visible screen** and **Full scrollback** buttons when scrollback exists.
+- Removed the duplicate `Spin out to full terminal` entry from the Shell actions menu and fixed the full-width bottom divider below collapsible project groups in the Terminals sidebar.
+
+### Documentation
+
+- Clarified in `README.md` / `README.ja.md` that `node` / `npm` is only required when building from source.
+
 ## [1.0.0] - 2026-12-29
 
 First major release of Overtone — the self-hosted multi-model Agentic Development Environment (ADE) cockpit for **Antigravity (Gemini)**, **Claude Code**, and **Codex CLI**.
