@@ -593,6 +593,8 @@ body:has(.split-handle.resizing) iframe { pointer-events: none; }
   background: var(--s1); color: var(--ink2);
 }
 .project-rows { margin-left: 10px; border-left: 1px solid var(--line); }
+.term-list > li:has(> .project-heading) { border-bottom: 1px solid var(--line); }
+.term-list .project-rows > :last-child { border-bottom: 0; }
 .artifact-list > li { flex: none; min-width: 0; }
 .artifact-list .project-rows { display: grid; gap: 4px; padding: 4px 0 0 6px; }
 .term-list .brand-logo { pointer-events: none; }

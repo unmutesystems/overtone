@@ -791,7 +791,10 @@ export function TerminalsView({
             type="button"
             className={launching ? "term-item term-add on" : "term-item term-add"}
             aria-current={launching || undefined}
-            onClick={() => onSelect(NEW)}
+            onClick={() => {
+              if (currentSession?.cwd) changeCwd(currentSession.cwd);
+              onSelect(NEW);
+            }}
           >
             + Add new
           </button>
@@ -1090,7 +1093,6 @@ export function TerminalsView({
             </button>
             {active && shellOpen && shellSession && (
               <div key={shellSession.terminal_id} className="artifact-menu" id="shell-actions" popover="auto">
-                <button type="button" className="btn btn-ghost" onClick={spinOut}>Spin out to full terminal</button>
                 <button type="button" className="btn btn-danger" popoverTarget="shell-actions"
                   popoverTargetAction="hide" onClick={() => close(shellSession)}>Close shell</button>
               </div>
