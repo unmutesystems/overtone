@@ -28,18 +28,29 @@ function pace(remaining: number, elapsed: number, duration: number): Pace {
   return { ...status, summary, projection: { x: end * 100, y: Math.min(rate, 1) * 100 } };
 }
 
-export function BucketBurndown({ series, now }: { series: QuotaBurndownSeries; now: number }) {
+export function activeBurndown(series: QuotaBurndownSeries, now: number) {
   const reset = Date.parse(series.reset_time ?? "");
   const start = series.window_start ? Date.parse(series.window_start)
     : reset - (series.window_seconds ?? 0) * 1000;
   if (!(start <= now && now < reset)) return null;
 
-  const duration = reset - start;
-  const elapsed = (now - start) / duration;
   const samples = series.points.map(p => ({ time: Date.parse(p.observed_at), value: p.remaining_fraction }))
     .filter(p => p.time >= start && p.time <= now && p.value >= 0 && p.value <= 1)
     .sort((a, b) => a.time - b.time);
   const remaining = series.current_remaining ?? samples.at(-1)?.value;
+  if (remaining != null) {
+    if (samples.at(-1)?.time === now) samples.pop();
+    samples.push({ time: now, value: remaining });
+  }
+  return { series, now, start, reset, samples, remaining };
+}
+
+type Burndown = NonNullable<ReturnType<typeof activeBurndown>>;
+
+export function BucketBurndown({ chart }: { chart: Burndown }) {
+  const { series, now, start, reset, remaining } = chart;
+  const duration = reset - start;
+  const elapsed = (now - start) / duration;
   const title = series.bucket_name || series.group_name || series.bucket_id;
   const tick = (time: number) => series.window_kind === "7d"
     ? new Date(time).toLocaleDateString("en-US", { month: "short", day: "numeric" })
@@ -47,11 +58,7 @@ export function BucketBurndown({ series, now }: { series: QuotaBurndownSeries; n
 
   const status = remaining == null ? undefined : pace(remaining, elapsed, duration);
   const projection = status?.projection;
-  if (remaining != null) {
-    if (samples.at(-1)?.time === now) samples.pop();
-    samples.push({ time: now, value: remaining });
-  }
-  const points = samples.map(({ time, value }) => ({
+  const points = chart.samples.map(({ time, value }) => ({
     time, value, x: (time - start) / duration * 100, y: (1 - value) * 100,
   }));
   const current = points.at(-1);
