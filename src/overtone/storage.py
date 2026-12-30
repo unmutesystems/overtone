@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,7 +29,7 @@ from overtone.models import (
     utc_now_iso,
 )
 from overtone.security import redact_secrets
-from overtone.telemetry import merge_quota_snapshots
+from overtone.telemetry import merge_quota_snapshots, parse_utc_iso
 
 
 def _orchestrator_node_id(task: dict[str, Any]) -> str:
@@ -140,6 +141,19 @@ def _encode_payload(payload: Any) -> str:
     return encoded
 
 
+# Providers report the same window's reset time with a little jitter (Codex: about 1s).
+QUOTA_RESET_TOLERANCE_SECONDS = 300
+_QUOTA_PRUNE_INTERVAL_SECONDS = 3600
+
+
+def same_quota_reset(a: str | None, b: str | None) -> bool:
+    """Whether two normalized reset times belong to the same quota window."""
+    if a is None or b is None:
+        return a is b
+    delta = datetime.fromisoformat(a) - datetime.fromisoformat(b)
+    return abs(delta.total_seconds()) <= QUOTA_RESET_TOLERANCE_SECONDS
+
+
 # Marks an override field that set_model_override() leaves as it is (None clears it).
 UNSET: Any = object()
 
@@ -167,6 +181,7 @@ class DispatcherStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._quota_history_pruned_at: float | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
@@ -333,6 +348,22 @@ class DispatcherStore:
                     snapshot_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                -- Thinned time series of observed quota values (burndown chart)
+                CREATE TABLE IF NOT EXISTS provider_quota_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    group_name TEXT NOT NULL,
+                    bucket_id TEXT NOT NULL,
+                    bucket_name TEXT NOT NULL,
+                    window TEXT NOT NULL,
+                    remaining_fraction REAL NOT NULL,
+                    reset_time TEXT,
+                    observed_at TEXT NOT NULL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_history
+                    ON provider_quota_history(provider, bucket_id, observed_at);
 
                 -- User ON/OFF choices per catalog model; they win over `enabled` in the config file
                 """
@@ -668,6 +699,109 @@ class DispatcherStore:
             return json.loads(row["snapshot_json"])
         except json.JSONDecodeError:
             return None
+
+    def record_quota_history(
+        self,
+        provider: str,
+        snapshot: dict[str, Any],
+        *,
+        min_heartbeat_seconds: int = 1800,
+        retention_days: int = 14,
+    ) -> int:
+        """Append the buckets of a quota snapshot that add information; returns the number of rows inserted."""
+        return self.record_quota_history_batch(
+            provider, [snapshot], min_heartbeat_seconds=min_heartbeat_seconds, retention_days=retention_days
+        )
+
+    def record_quota_history_batch(
+        self,
+        provider: str,
+        snapshots: list[dict[str, Any]],
+        *,
+        min_heartbeat_seconds: int = 1800,
+        retention_days: int = 14,
+    ) -> int:
+        """`record_quota_history` for many snapshots (oldest first) in one transaction.
+
+        A point is compared with the stored point just before it, so older seed points can arrive late.
+        """
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+        inserted = 0
+        with self._lock:
+            now = time.monotonic()
+            pruned_at = self._quota_history_pruned_at
+            if pruned_at is None or now - pruned_at >= _QUOTA_PRUNE_INTERVAL_SECONDS:
+                self._conn.execute("DELETE FROM provider_quota_history WHERE observed_at < ?", (cutoff,))
+                self._quota_history_pruned_at = now
+            for snapshot in snapshots:
+                observed_at = parse_utc_iso(snapshot.get("collected_at")) or datetime.now(timezone.utc).isoformat()
+                if observed_at < cutoff:
+                    continue
+                for group in snapshot.get("groups") or []:
+                    for bucket in group.get("buckets") or []:
+                        remaining = bucket.get("remaining_fraction")
+                        bucket_id = str(bucket.get("id") or bucket.get("name") or "")
+                        if not bucket_id or isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+                            continue
+                        reset_time = parse_utc_iso(bucket.get("reset_time"))
+                        last = self._conn.execute(
+                            "SELECT remaining_fraction, reset_time, observed_at FROM provider_quota_history "
+                            "WHERE provider = ? AND bucket_id = ? AND observed_at <= ? "
+                            "ORDER BY observed_at DESC LIMIT 1",
+                            (provider, bucket_id, observed_at),
+                        ).fetchone()
+                        if last is not None:
+                            age = datetime.fromisoformat(observed_at) - datetime.fromisoformat(last["observed_at"])
+                            if last["observed_at"] == observed_at or (
+                                same_quota_reset(reset_time, last["reset_time"])
+                                and round(abs(remaining - last["remaining_fraction"]), 6) < 0.001
+                                and age.total_seconds() < min_heartbeat_seconds
+                            ):
+                                continue
+                        inserted += self._conn.execute(
+                            "INSERT OR IGNORE INTO provider_quota_history (provider, group_name, bucket_id, "
+                            "bucket_name, window, remaining_fraction, reset_time, observed_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                provider,
+                                redact_secrets(str(group.get("name") or "")),
+                                bucket_id,
+                                redact_secrets(str(bucket.get("name") or bucket_id)),
+                                str(bucket.get("window") or ""),
+                                float(remaining),
+                                reset_time,
+                                observed_at,
+                            ),
+                        ).rowcount
+            self._conn.commit()
+        return inserted
+
+    def has_quota_history(self, provider: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM provider_quota_history WHERE provider = ? LIMIT 1", (provider,)
+            ).fetchone()
+        return row is not None
+
+    def get_quota_history(self, *, days: int = 14) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Points of the last `days` days by (provider, bucket_id), oldest first."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT provider, bucket_id, remaining_fraction, reset_time, observed_at "
+                "FROM provider_quota_history WHERE observed_at >= ? ORDER BY observed_at",
+                (cutoff,),
+            ).fetchall()
+        history: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+            history.setdefault((row["provider"], row["bucket_id"]), []).append(
+                {
+                    "observed_at": row["observed_at"],
+                    "remaining_fraction": row["remaining_fraction"],
+                    "reset_time": row["reset_time"],
+                }
+            )
+        return history
 
     def set_model_override(self, model_name: str, *, enabled: bool | None = UNSET, role: str | None = UNSET) -> None:
         """Store the given fields, keeping the others. A row that no longer overrides anything is deleted."""

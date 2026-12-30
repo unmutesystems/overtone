@@ -28,6 +28,8 @@ telemetry:
   ai_summary_enabled: false
   collect_agy_usage: true
   agy_usage_cache_seconds: 60
+  # Passive quota history sampling for the burndown chart (zero LLM calls). 0 disables the background sampler.
+  quota_sample_interval_seconds: 1800
 
 # Update checks: reads one static file from the GitHub Releases CDN (never the rate-limited GitHub API).
 # Nothing is installed until you confirm it in the GUI or run 'overtone upgrade'.

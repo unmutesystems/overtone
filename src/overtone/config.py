@@ -34,6 +34,8 @@ class TelemetryConfig:
     ai_summary_enabled: bool = False
     collect_agy_usage: bool = True
     agy_usage_cache_seconds: int = 60
+    # Background quota history sampling; 0 disables it.
+    quota_sample_interval_seconds: int = 1800
 
 
 @dataclass(frozen=True)
@@ -304,6 +306,7 @@ def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
         ai_summary_enabled=bool(tel_raw.get("ai_summary_enabled", False)),
         collect_agy_usage=bool(tel_raw.get("collect_agy_usage", True)),
         agy_usage_cache_seconds=int(tel_raw.get("agy_usage_cache_seconds", 60)),
+        quota_sample_interval_seconds=int(tel_raw.get("quota_sample_interval_seconds", 1800)),
     )
 
     billing_raw = raw.get("billing", {}) or {}

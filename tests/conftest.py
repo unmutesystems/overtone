@@ -66,6 +66,12 @@ def outside_subagent(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def isolated_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quota collection must not read the host's ~/.codex sessions."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+
+
+@pytest.fixture(autouse=True)
 def close_stores(monkeypatch: pytest.MonkeyPatch):
     """`AgentDispatcher.stop()` leaves SQLite open; close every store a test created."""
     stores: list[DispatcherStore] = []
@@ -159,7 +165,9 @@ def make_test_config(
         default_max_retries=1,
         retry_backoff_seconds=retry_backoff_seconds,
         poll_interval_seconds=0.05,
-        telemetry=TelemetryConfig(passive_only=True, ai_summary_enabled=False, collect_agy_usage=False),
+        telemetry=TelemetryConfig(
+            passive_only=True, ai_summary_enabled=False, collect_agy_usage=False, quota_sample_interval_seconds=0
+        ),
         billing=BillingPolicy(
             prefer_subscription=True,
             allow_paid_api=allow_paid_api,
