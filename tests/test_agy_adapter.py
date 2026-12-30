@@ -7,12 +7,14 @@ import dataclasses
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from overtone import cli
+from overtone.adapters import AdapterRegistry
 from overtone.adapters.agy_cli import AgyCliAdapter, parse_agy_models
 from overtone.adapters.claude_code import DELIVERABLE_END, DELIVERABLE_START
 from overtone.config import AgyCliConfig, ModelPricing, load_config
@@ -95,6 +97,8 @@ here = Path({str(tmp_path)!r})
 args = sys.argv[1:]
 name = "login" if args[:2] == ["login", "--status"] else "models" if args == ["models"] else "run"
 (here / f"env-{{name}}.json").write_text(json.dumps(dict(os.environ)))
+with (here / "calls.log").open("a") as log:
+    log.write(name + "\\n")
 if name == "login":
     print({login!r})
     sys.exit({login_rc})
@@ -216,6 +220,53 @@ async def test_missing_cli_disabled_model_paid_billing_and_hanging_cli(tmp_path:
     slow.chmod(0o755)
     adapter.config.agy_cli = AgyCliConfig(binary=str(slow), auth_check_timeout_seconds=0.2)
     assert (await adapter.verify_auth(neon)).auth_method == "timeout"
+
+
+def commands(tmp_path: Path) -> list[str]:
+    log = tmp_path / "calls.log"
+    return log.read_text().split() if log.exists() else []
+
+
+async def test_plan_lookup_is_shared_and_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = make_adapter(tmp_path)
+    models = [adapter.config.models[NEON], adapter.config.models[HELIUM]]
+    assert all(r.ok for r in await asyncio.gather(*(adapter.verify_auth(m) for m in models)))
+    outcome, _ = await run(adapter, tmp_path)
+    assert outcome.status == TaskStatus.COMPLETED
+    assert commands(tmp_path) == ["login", "models", "run"]
+
+    adapter.invalidate_auth_cache()
+    await adapter.verify_auth(models[0])
+    assert commands(tmp_path)[3:] == ["login", "models"]
+
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + 61)
+    await adapter.verify_auth(models[0])
+    assert commands(tmp_path)[5:] == ["login", "models"]
+
+
+async def test_failed_lookups_are_not_cached(tmp_path: Path) -> None:
+    adapter = make_adapter(tmp_path, login_rc=1)
+    assert not (await adapter.verify_auth(adapter.config.models[NEON])).ok
+    make_fake_agy(tmp_path)  # The user signs in.
+    assert (await adapter.verify_auth(adapter.config.models[NEON])).ok
+
+
+async def test_a_gemini_task_lists_the_plan_once_until_refreshed(tmp_path: Path, sample_git_repo: Path) -> None:
+    adapter = make_adapter(tmp_path)
+    cfg = adapter.config
+    cfg.models = {NEON: cfg.models[NEON]}
+    registry = AdapterRegistry()
+    registry.register(adapter)
+    disp = AgentDispatcher(cfg, registry=registry)
+    async with running(disp):
+        res = await disp.submit_task(purpose="p", repo_path=str(sample_git_repo), model=NEON, use_worktree=False)
+        done = (await wait_for_statuses(disp, [res["task_id"]]))[res["task_id"]]
+        assert done["status"] == "completed"
+        assert commands(tmp_path) == ["login", "models", "run"]
+
+        await disp.list_models(refresh=True)
+        assert commands(tmp_path)[3:] == ["login", "models"]
 
 
 def test_model_list_parsing() -> None:

@@ -18,6 +18,7 @@ from overtone.adapters.claude_code import ClaudeCodeAdapter
 from overtone.adapters.codex_cli import CodexCliAdapter
 from overtone.config import ClaudeCodeConfig, CodexCliConfig, load_config
 from overtone.dispatcher import AgentDispatcher
+from overtone.lifecycle import ASSETS_DIR
 from overtone.mcp_server import create_mcp_server
 from overtone.models import TaskSpec, TaskStatus
 from tests.conftest import asgi_client, make_spec, make_test_config, mcp_result
@@ -88,7 +89,7 @@ def test_instructions_describe_each_profile(dispatcher: AgentDispatcher, monkeyp
         return create_mcp_server(dispatcher.config, dispatcher=dispatcher, profile=profile)[0].instructions or ""
 
     full, artifacts = instructions("full"), instructions("artifacts")
-    for text in ("claude-opus-5-6", "gpt-6.3-astra", "gemini-4-neon-high", "gemini-helium-high", "list_models", "allow_mcp=True", *ARTIFACT_TOOLS):
+    for text in ("list_models", "available_models", "role", "allow_mcp=True", *ARTIFACT_TOOLS):
         assert text in full
     for text in ("requires_response=True", "Artifact response received for", *ARTIFACT_TOOLS):
         assert text in artifacts
@@ -96,6 +97,19 @@ def test_instructions_describe_each_profile(dispatcher: AgentDispatcher, monkeyp
 
     monkeypatch.setenv("OVERTONE_SUBAGENT", "1")
     assert "not available" in instructions("full")
+
+
+def test_routing_guidance_names_no_models(dispatcher: AgentDispatcher) -> None:
+    """config.yaml plus the GUI overrides are the only place that says which model does what."""
+    full = create_mcp_server(dispatcher.config, dispatcher=dispatcher)[0].instructions or ""
+    rule = (ASSETS_DIR / "rules" / "overtone.md").read_text(encoding="utf-8")
+    skill = (ASSETS_DIR / "skills" / "overtone" / "SKILL.md").read_text(encoding="utf-8")
+    catalog = load_config(dispatcher.config.state_dir / "missing.yaml").models
+    assert catalog and all(model.role.strip() for model in catalog.values())
+    for text in (full, rule, skill):
+        assert "list_models" in text
+        assert [name for name in catalog if name in text] == []
+    assert "orchestrated by Overtone" in rule.split("## ")[0]
 
 
 @pytest.mark.parametrize(

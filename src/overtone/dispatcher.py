@@ -55,7 +55,13 @@ from overtone.models import (
     utc_now_iso,
 )
 from overtone.security import redact_secrets
-from overtone.storage import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_RESPONSE, DispatcherStore
+from overtone.storage import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_RESPONSE,
+    UNSET,
+    DispatcherStore,
+    ModelOverride,
+)
 from overtone.telemetry import (
     PROVIDER_LABELS,
     AgyUsageCollector,
@@ -73,6 +79,18 @@ logger = logging.getLogger("overtone")
 AUTH_CACHE_SECONDS = 60.0
 # Short, so that a fresh login is noticed soon.
 AUTH_FAILURE_CACHE_SECONDS = 10.0
+# The role goes into every list_models() answer, so it must stay short.
+MAX_MODEL_ROLE_CHARS = 500
+
+
+def _apply_override(model: ModelConfig, override: ModelOverride | None) -> ModelConfig:
+    if override is None:
+        return model
+    return replace(
+        model,
+        enabled=model.enabled if override.enabled is None else override.enabled,
+        role=model.role if override.role is None else override.role,
+    )
 
 
 def generate_task_id(prefix: str = "task") -> str:
@@ -144,12 +162,12 @@ class AgentDispatcher:
     # ---------- model availability ----------
 
     def effective_models(self) -> list[ModelConfig]:
-        """The catalog with the user's ON/OFF overrides applied.
+        """The catalog with the user's ON/OFF and role overrides applied.
 
         Overrides are read from SQLite each time, so an embedded dispatcher sees what the daemon stored.
         """
         overrides = self.store.get_model_overrides()
-        return [replace(m, enabled=overrides.get(m.name, m.enabled)) for m in self.config.models.values()]
+        return [_apply_override(m, overrides.get(m.name)) for m in self.config.models.values()]
 
     def _enabled_models(self, provider: str) -> list[ModelConfig]:
         return [m for m in self.effective_models() if m.provider == provider and m.enabled]
@@ -158,16 +176,20 @@ class AgentDispatcher:
         model = self.config.resolve_model(name)
         if model is None:
             return None
-        return replace(model, enabled=self.store.get_model_overrides().get(model.name, model.enabled))
+        return _apply_override(model, self.store.get_model_overrides().get(model.name))
 
     def _is_runnable_by_policy(self, model: ModelConfig) -> bool:
         paid_blocked = model.billing_mode == "api_payg" and not self.config.billing.allow_paid_api
         return model.enabled and not paid_blocked and self.registry.get(model.provider) is not None
 
+    @staticmethod
+    def _auth_key(model: ModelConfig) -> tuple[str, str, bool, str]:
+        # The model ID is part of the key because a plan may include one model of a provider but not another.
+        return (model.provider, model.model_id, model.enabled, model.billing_mode)
+
     async def _verify_model_auth(self, model: ModelConfig) -> AuthCheckResult:
         """verify_auth() with a short-lived cache. Never raises: a broken CLI is an unavailable model."""
-        # The model ID is part of the key because a plan may include one model of a provider but not another.
-        key = (model.provider, model.model_id, model.enabled, model.billing_mode)
+        key = self._auth_key(model)
         async with self._auth_locks.setdefault(key, asyncio.Lock()):
             hit = self._auth_cache.get(key)
             if hit is not None and time.monotonic() < hit[0]:
@@ -192,6 +214,10 @@ class AgentDispatcher:
 
     def _invalidate_live_caches(self) -> None:
         self._auth_cache.clear()
+        for adapter in self.registry.all().values():
+            invalidate = getattr(adapter, "invalidate_auth_cache", None)
+            if invalidate is not None:
+                invalidate()
         self.agy_collector.invalidate()
         self.codex_collector.invalidate()
         self.account_collector.invalidate()
@@ -217,29 +243,95 @@ class AgentDispatcher:
             )
         return model
 
-    def set_model_enabled(self, model_name: str, enabled: bool) -> dict[str, Any]:
-        """Persist the user's ON/OFF choice. It applies to new submissions and to tasks still in the queue."""
+    def update_model(self, model_name: str, *, enabled: bool | None = None, role: str | None = UNSET) -> dict[str, Any]:
+        """Persist the user's ON/OFF choice and/or routing role and return the model's entry.
+
+        None keeps `enabled` as it is. A role of None, blank, or equal to config.yaml's removes the role override.
+        A value equal to config.yaml's is not stored, so later edits of that file take effect.
+        ON/OFF applies to new submissions and to tasks still in the queue.
+        """
         model = self.config.resolve_model(model_name)
         if model is None:
             raise ValueError(f"MODEL_UNKNOWN: Unknown model '{model_name}'.")
-        if enabled and model.billing_mode != "subscription" and not self.config.billing.allow_paid_api:
+        if model.billing_mode != "subscription" and not self.config.billing.allow_paid_api:
             raise ValueError(
                 f"BILLING_POLICY_VIOLATION: Model '{model.name}' uses billing_mode={model.billing_mode}, "
-                "which cannot be enabled while billing.allow_paid_api is false."
+                "which cannot be changed while billing.allow_paid_api is false."
             )
-        self.store.set_model_override(model.name, enabled)
-        if model.provider == "claude_code":
-            uses_claude = bool(self._enabled_models("claude_code"))
-            self.account_collector.claude_binary = self.config.claude_code.binary if uses_claude else None
-        self._publish({"kind": "models_updated", "model": model.name, "enabled": enabled})
+        changes: dict[str, Any] = {}
+        if enabled is not None:
+            changes["enabled"] = None if enabled == model.enabled else enabled
+        if role is not UNSET:
+            text = (role or "").strip()
+            if text in ("", model.role.strip()):
+                changes["role"] = None
+            elif len(text) > MAX_MODEL_ROLE_CHARS:
+                raise ValueError(f"INVALID_REQUEST: role must be at most {MAX_MODEL_ROLE_CHARS} characters.")
+            else:
+                changes["role"] = text
+        self.store.set_model_override(model.name, **changes)
+        self._apply_model_changes()
+        effective = self._resolve_model(model.name)
+        assert effective is not None
+        self._publish({"kind": "models_updated", "model": model.name, "enabled": effective.enabled})
+        return self._cached_model_entry(effective)
+
+    def set_model_enabled(self, model_name: str, enabled: bool) -> dict[str, Any]:
+        return self.update_model(model_name, enabled=enabled)
+
+    def reset_models(self, model_name: str | None = None) -> dict[str, Any]:
+        """Drop the overrides of one model, or of all, so that config.yaml applies again."""
+        model = None
+        if model_name is not None:
+            model = self.config.resolve_model(model_name)
+            if model is None:
+                raise ValueError(f"MODEL_UNKNOWN: Unknown model '{model_name}'.")
+        self.store.delete_model_override(model.name if model else None)
+        self._apply_model_changes()
+        payload: dict[str, Any] = {"kind": "models_updated", "model": model.name if model else None, "reset": True}
+        self._publish(payload)
+        return {"reset": True, "models": [self._cached_model_entry(m) for m in self.effective_models()]}
+
+    def _apply_model_changes(self) -> None:
+        uses_claude = bool(self._enabled_models("claude_code"))
+        self.account_collector.claude_binary = self.config.claude_code.binary if uses_claude else None
+
+    @staticmethod
+    def _auth_info(check: AuthCheckResult) -> dict[str, Any]:
         return {
-            "model": model.name,
-            "enabled": enabled,
-            "config_enabled": model.enabled,
-            "overridden": True,
-            "provider": model.provider,
-            "billing_mode": model.billing_mode,
+            "ok": check.ok,
+            "auth_method": check.auth_method,
+            "billing_mode": check.billing_mode,
+            "reason": check.reason,
+            "error_code": check.error_code,
+            "details": check.details,
+            "extra_usage_verifiable_via_cli": check.extra_usage_verifiable_via_cli,
+            "manual_verification_note": check.manual_verification_note,
         }
+
+    def _model_entry(self, model: ModelConfig, auth_info: dict[str, Any] | None) -> dict[str, Any]:
+        """One model of the API catalog. `model` carries the effective values, self.config the defaults."""
+        default = self.config.models[model.name]
+        return {
+            "name": model.name,
+            "provider": model.provider,
+            "model_id": model.model_id,
+            "canonical_model_id": model.canonical_model_id,
+            "role": model.role,
+            "config_role": default.role,
+            "effort": model.effort,
+            "enabled": model.enabled,
+            "config_enabled": default.enabled,
+            "overridden": (model.enabled, model.role) != (default.enabled, default.role),
+            "available": self._is_runnable_by_policy(model) and (auth_info is None or auth_info["ok"]),
+            "billing_mode": model.billing_mode,
+            "auth_status": auth_info,
+        }
+
+    def _cached_model_entry(self, model: ModelConfig) -> dict[str, Any]:
+        """The entry with the last known auth status. Writes answer at once instead of running the vendor CLIs."""
+        hit = self._auth_cache.get(self._auth_key(model))
+        return self._model_entry(model, self._auth_info(hit[1]) if hit else None)
 
     def _get_project_semaphore(self, project_key: str) -> asyncio.Semaphore:
         sem = self._project_semaphores.get(project_key)
@@ -1063,42 +1155,15 @@ class AgentDispatcher:
         """
         if refresh:
             self._invalidate_live_caches()
-        overrides = self.store.get_model_overrides()
         models = self.effective_models()
 
         async def _auth_status(model: ModelConfig) -> dict[str, Any] | None:
             if not check_auth or self.registry.get(model.provider) is None:
                 return None
-            check = await self._verify_model_auth(model)
-            return {
-                "ok": check.ok,
-                "auth_method": check.auth_method,
-                "billing_mode": check.billing_mode,
-                "reason": check.reason,
-                "error_code": check.error_code,
-                "details": check.details,
-                "extra_usage_verifiable_via_cli": check.extra_usage_verifiable_via_cli,
-                "manual_verification_note": check.manual_verification_note,
-            }
+            return self._auth_info(await self._verify_model_auth(model))
 
-        items: list[dict[str, Any]] = []
-        for model, auth_info in zip(models, await asyncio.gather(*(_auth_status(m) for m in models))):
-            items.append(
-                {
-                    "name": model.name,
-                    "provider": model.provider,
-                    "model_id": model.model_id,
-                    "canonical_model_id": model.canonical_model_id,
-                    "role": model.role,
-                    "effort": model.effort,
-                    "enabled": model.enabled,
-                    "config_enabled": self.config.models[model.name].enabled,
-                    "overridden": model.name in overrides,
-                    "available": self._is_runnable_by_policy(model) and (auth_info is None or auth_info["ok"]),
-                    "billing_mode": model.billing_mode,
-                    "auth_status": auth_info,
-                }
-            )
+        statuses = await asyncio.gather(*(_auth_status(m) for m in models))
+        items = [self._model_entry(model, auth_info) for model, auth_info in zip(models, statuses)]
 
         return {
             "models": items,

@@ -32,15 +32,12 @@ _ARTIFACT_TOOLS = frozenset({"publish_artifact", "get_artifact", "list_artifacts
 
 _FULL_INSTRUCTIONS = (
     "Overtone asynchronous local dispatcher for delegating design, implementation, review, and testing "
-    "tasks to claude-fable-5-2 / claude-opus-5-6 / claude-sonnet-5-6 via claude.ai subscription auth (primary for "
-    "long-running and core work) and to Codex via ChatGPT subscription auth: gpt-6.3-astra (frontend UI, "
-    "second opinion), gpt-6.2-sol (bounded backup while Claude is rate-limited), gpt-6-luna (non-code "
-    "batch/classification/triage), and to Gemini via Antigravity CLI Google sign-in: gemini-4-neon-high (broad "
-    "research, long-context analysis, general implementation), gemini-helium-high (fast, light, bounded tasks). "
-    "Always pass the official model ID. The user can switch models ON/OFF at any time and a CLI may be missing or "
-    "signed out, so call list_models before choosing and pick only from its available_models. submit_task fails at "
-    "once with MODEL_DISABLED or AUTH_REJECTED and lists 'Available models: ...' otherwise; choose another one from "
-    "that list, or ask the user if they had named the model themselves. "
+    "tasks to Claude, Codex, and Gemini subagents on the user's own subscriptions. "
+    "The model catalog and each model's routing role are the user's settings and can change at any time, so call "
+    "list_models before choosing: pick from its available_models the model whose role best fits the task, and pass "
+    "its official model ID. A model the user named takes precedence. submit_task fails at once with MODEL_DISABLED "
+    "or AUTH_REJECTED and lists 'Available models: ...' when the model cannot run; choose another one from that "
+    "list, or ask the user if they had named the model themselves. "
     "Paid API use is never allowed without explicit user approval. Supports both lightweight "
     "direct/read-only execution (use_worktree=false, no merge overhead) and isolated Git worktree "
     "execution (use_worktree=true) for parallel, large, or high-risk work. "
@@ -428,6 +425,7 @@ def create_mcp_server(
         """List models with role, ON/OFF state, billing mode, and login status. Call this before choosing a model.
 
         Choose only from available_models: those switched on, installed, signed in, and on the user's plan.
+        Each model's role is the user's current routing policy (config.yaml plus edits made in the GUI).
         Login checks are cached briefly; pass refresh=True after the user has signed in again.
         """
         if enable_daemon_proxy:

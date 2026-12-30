@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from overtone.adapters.base import AuthCheckResult
 from overtone.adapters.mock import MockBehavior
 from overtone.config import BillingPolicy, ModelConfig
 from overtone.dispatcher import AgentDispatcher
+from overtone.storage import DispatcherStore, ModelOverride
 from tests.conftest import (
     asgi_client, make_dispatcher, make_mock_registry, make_test_config, running, serve, wait_for_statuses,
 )
@@ -243,15 +245,138 @@ async def test_model_toggle_rejects_bad_requests_and_paid_models(tmp_path: Path)
         assert (await client.patch("/api/models/nope", json={"enabled": True})).status_code == 404
         evil = await client.patch(url, json={"enabled": False}, headers={"Origin": "https://evil.example"})
         assert evil.status_code == 403
+        # Without the permission, a paid model cannot be edited at all.
+        for body in ({"enabled": False}, {"role": "cheap"}, {"role": None}):
+            refused = await client.patch(url, json=body)
+            assert (refused.status_code, refused.json()["error_code"]) == (400, "BILLING_POLICY_VIOLATION")
         assert disp.store.get_model_overrides() == {}
 
-        assert (await client.patch(url, json={"enabled": False})).status_code == 200
         disp.config.billing = BillingPolicy(allow_paid_api=True)
         assert (await client.patch(url, json={"enabled": True})).status_code == 200
         # The override does not outlive the permission it needed.
         disp.config.billing = BillingPolicy(allow_paid_api=False)
         listing = (await client.get("/api/models?check_auth=false")).json()
         assert "deepseek-reasoner" not in listing["available_models"]
+
+
+async def test_role_override_persists_and_each_field_is_kept(tmp_path: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state")
+    name, url = "claude-opus-5-6", "/api/models/claude-opus-5-6"
+    default = disp.config.models[name].role
+    fields = ("role", "config_role", "enabled", "config_enabled", "overridden")
+    events = disp.subscribe()
+    async with asgi_client(disp) as client:
+
+        async def patch(**body: object) -> list:
+            reply = await client.patch(url, json=body)
+            assert reply.status_code == 200, reply.text
+            return [reply.json()[k] for k in fields]
+
+        assert await patch(role="  reviews only \n") == ["reviews only", default, True, True, True]
+        assert events.get_nowait() == {"kind": "models_updated", "model": name, "enabled": True}
+        assert await patch(enabled=False) == ["reviews only", default, False, True, True]
+
+        # Both survive a new dispatcher, and reach its routing data.
+        other, _ = make_dispatcher(tmp_path / "state")
+        listed = by_name(await other.list_models(check_auth=False))[name]
+        assert (listed["role"], listed["enabled"]) == ("reviews only", False)
+
+        assert await patch(role="docs") == ["docs", default, False, True, True]
+        assert await patch(enabled=True) == ["docs", default, True, True, True]
+        for cleared in (None, "", "   ", f" {default} "):
+            await patch(role="temporary")
+            assert await patch(role=cleared) == [default, default, True, True, False], repr(cleared)
+            assert disp.store.get_model_overrides() == {}
+        assert await patch(enabled=False, role="x" * 500) == ["x" * 500, default, False, True, True]
+        assert disp.store.get_model_overrides() == {name: ModelOverride(False, "x" * 500)}
+
+        for body in ({"role": "y" * 501}, {"role": 1}, {"role": ["a"]}, {"enabled": None}, {"role": "a", "x": 1}):
+            refused = await client.patch(url, json=body)
+            assert (refused.status_code, refused.json()["error_code"]) == (400, "INVALID_REQUEST"), body
+        assert (await client.patch("/api/models/nope", json={"role": "a"})).status_code == 404
+        assert disp.store.get_model_overrides() == {name: ModelOverride(False, "x" * 500)}
+
+
+async def test_reset_one_or_all_models(tmp_path: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state")
+    opus, sonnet = "claude-opus-5-6", "claude-sonnet-5-6"
+
+    def change_both() -> None:
+        for name in (opus, sonnet):
+            disp.update_model(name, enabled=False, role="changed")
+
+    async with asgi_client(disp) as client:
+        change_both()
+        events = disp.subscribe()
+        reply = await client.post("/api/models/reset", json={"model": opus})
+        assert reply.status_code == 200 and reply.json()["reset"] is True
+        models = by_name(reply.json())
+        assert list(models) == list(disp.config.models)
+        assert (models[opus]["enabled"], models[opus]["role"], models[opus]["overridden"]) == (
+            True, disp.config.models[opus].role, False)
+        assert (models[sonnet]["enabled"], models[sonnet]["role"], models[sonnet]["overridden"]) == (False, "changed", True)
+        assert events.get_nowait() == {"kind": "models_updated", "model": opus, "reset": True}
+
+        for body in ({}, {"model": None}):
+            change_both()
+            while not events.empty():
+                events.get_nowait()
+            models = (await client.post("/api/models/reset", json=body)).json()["models"]
+            assert not any(m["overridden"] for m in models)
+            assert disp.store.get_model_overrides() == {}
+            assert events.get_nowait() == {"kind": "models_updated", "model": None, "reset": True}
+
+        change_both()
+        unknown = await client.post("/api/models/reset", json={"model": "nope"})
+        assert (unknown.status_code, unknown.json()["error_code"]) == (404, "MODEL_UNKNOWN")
+        for body in ({"model": 1}, {"x": 1}, []):
+            assert (await client.post("/api/models/reset", json=body)).status_code == 400
+        evil = await client.post("/api/models/reset", json={}, headers={"Origin": "https://evil.example"})
+        assert evil.status_code == 403
+        assert (await client.post("/api/models/reset", content=b"{}")).status_code == 400
+        assert set(disp.store.get_model_overrides()) == {opus, sonnet}
+
+
+async def test_model_writes_keep_the_cached_auth_status(tmp_path: Path) -> None:
+    disp, adapter = plan_dispatcher(tmp_path, NEON)
+    async with asgi_client(disp) as client:
+        # Nothing is cached yet, and a write does not run the vendor CLIs.
+        reply = (await client.patch(f"/api/models/{NEON}", json={"role": "a"})).json()
+        assert reply["auth_status"] is None and adapter.calls == []
+
+        await client.get("/api/models")
+        calls = len(adapter.calls)
+        reply = (await client.patch(f"/api/models/{HELIUM}", json={"role": "b"})).json()
+        assert (reply["auth_status"]["auth_method"], reply["available"]) == ("plan_unavailable", False)
+        reset = by_name((await client.post("/api/models/reset", json={})).json())
+        assert reset[NEON]["auth_status"]["ok"] and reset[NEON]["available"]
+        assert len(adapter.calls) == calls
+
+
+def test_overrides_table_of_an_earlier_build_is_migrated(tmp_path: Path) -> None:
+    path = tmp_path / "dispatcher.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE model_overrides (model_name TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO model_overrides VALUES ('a', 0, 't')")
+    conn.close()
+
+    for _ in range(2):
+        store = DispatcherStore(path)
+        assert store.get_model_overrides()["a"] == ModelOverride(False, None)
+        store.close()
+
+    store = DispatcherStore(path)
+    store.set_model_override("b", role="only a role")
+    store.set_model_override("a", role="kept")
+    assert store.get_model_overrides() == {"a": ModelOverride(False, "kept"), "b": ModelOverride(None, "only a role")}
+    store.set_model_override("a", enabled=None)
+    store.set_model_override("b", role=None)
+    assert store.get_model_overrides() == {"a": ModelOverride(None, "kept")}
+    store.delete_model_override()
+    assert store.get_model_overrides() == {}
+    store.close()
 
 
 async def test_models_updated_is_streamed(tmp_path: Path) -> None:

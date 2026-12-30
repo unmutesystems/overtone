@@ -532,9 +532,27 @@ def create_http_app(
             return _error_response(ValueError("FORBIDDEN_ORIGIN: untrusted Origin or Host."), 403)
         try:
             body = await _read_json_object(request)
-            if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
-                raise ValueError("INVALID_REQUEST: body must be {\"enabled\": true or false}.")
-            return JSONResponse(disp.set_model_enabled(request.path_params["model_name"], body["enabled"]))
+            if (
+                not body
+                or not set(body) <= {"enabled", "role"}
+                or ("enabled" in body and not isinstance(body["enabled"], bool))
+                or ("role" in body and not isinstance(body["role"], (str, type(None))))
+            ):
+                raise ValueError(
+                    "INVALID_REQUEST: body must have \"enabled\" (true or false) and/or \"role\" (string or null)."
+                )
+            return JSONResponse(disp.update_model(request.path_params["model_name"], **body))
+        except ValueError as exc:
+            return _error_response(exc, 404 if str(exc).startswith("MODEL_UNKNOWN") else 400)
+
+    async def api_reset_models(request: Request) -> JSONResponse:
+        if not _is_trusted_request(request, cfg):
+            return _error_response(ValueError("FORBIDDEN_ORIGIN: untrusted Origin or Host."), 403)
+        try:
+            body = await _read_json_object(request)
+            if not set(body) <= {"model"} or not isinstance(body.get("model"), (str, type(None))):
+                raise ValueError("INVALID_REQUEST: body must be {} or {\"model\": \"<model name>\"}.")
+            return JSONResponse(disp.reset_models(body.get("model")))
         except ValueError as exc:
             return _error_response(exc, 404 if str(exc).startswith("MODEL_UNKNOWN") else 400)
 
@@ -661,6 +679,7 @@ def create_http_app(
         Route("/api/artifacts/{artifact_id}/files", api_upload_artifact_file, methods=["POST"]),
         Route("/api/artifacts/{artifact_id}/files/{filename:path}", api_artifact_file),
         Route("/api/models", api_models),
+        Route("/api/models/reset", api_reset_models, methods=["POST"]),
         Route("/api/models/{model_name}", api_patch_model, methods=["PATCH"]),
         Route("/api/usage", api_usage),
         Route("/api/stream/events", api_stream_events),

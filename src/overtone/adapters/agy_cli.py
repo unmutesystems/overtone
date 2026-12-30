@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import signal
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from overtone.adapters.claude_code import (
     detect_usage_limit,
     parse_deliverable_block,
 )
-from overtone.config import ModelConfig
+from overtone.config import DispatcherConfig, ModelConfig
 from overtone.models import TaskSpec, TaskStatus, TelemetryEvent, UsageInfo
 from overtone.security import (
     AGY_PAYG_BLOCKED_ENV_VARS,
@@ -50,6 +51,8 @@ _DENIED_COMMANDS = (
     "command(gh pr create)",
     "command(gh release)",
 )
+# A task checks auth at submit, prepare, and execute; `agy models` takes seconds each time.
+_PLAN_CACHE_SECONDS = 60.0
 _MODEL_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9._-]+)\s+\S")
 # The sign-in method in "Signed in as <account> (<method>)." that would bill per use.
 _PAID_LOGIN_RE = re.compile(r"(?i)api[ _-]?key|\([^()\n]*(?:vertex|service account|application default)[^()\n]*\)")
@@ -77,6 +80,17 @@ class AgyCliAdapter(AgentAdapter):
     """Runs Gemini Neon / Helium via Antigravity CLI using the signed-in Google account's plan only."""
 
     provider_name = "agy_cli"
+
+    def __init__(self, config: DispatcherConfig) -> None:
+        super().__init__(config)
+        # (expiry, binary, plan models) of the last successful sign-in and plan lookup.
+        self._plan_cache: tuple[float, str, list[str]] | None = None
+        self._plan_cache_generation = 0
+        self._plan_lock = asyncio.Lock()
+
+    def invalidate_auth_cache(self) -> None:
+        self._plan_cache = None
+        self._plan_cache_generation += 1
 
     def _resolve_binary(self) -> str | None:
         configured = os.path.expanduser(self.config.agy_cli.binary)
@@ -174,32 +188,49 @@ class AgyCliAdapter(AgentAdapter):
         env, stripped_vars = self._build_subscription_env()
         details: dict[str, Any] = {"stripped_payg_env_vars": stripped_vars}
 
-        rc, output = await self._run_status_command(agy_bin, env, "login", "--status")
-        if rc is None:
-            method = "timeout" if output == "timed out" else "error"
-            return _result(False, method, f"'agy login --status' failed: {output[:200]}", "AUTH_REJECTED", details)
-        paid_login = bool(_PAID_LOGIN_RE.search(output))
-        if rc != 0 or paid_login or not parse_agy_login_status(output):
-            return _result(
-                False,
-                "api_key" if paid_login else "unauthenticated",
-                "Refusing execution: 'agy login --status' must report 'Signed in as ...' with a Google account "
-                f"(rc={rc}, got: {redact_secrets(output.strip())[:200]}). API key auth is blocked. Run 'agy login'.",
-                "AUTH_REJECTED",
-                details,
-            )
+        async def _lookup_plan() -> list[str] | AuthCheckResult:
+            """Model IDs of the signed-in account's plan, or why they cannot be trusted."""
+            rc, output = await self._run_status_command(agy_bin, env, "login", "--status")
+            if rc is None:
+                method = "timeout" if output == "timed out" else "error"
+                return _result(False, method, f"'agy login --status' failed: {output[:200]}", "AUTH_REJECTED", details)
+            paid_login = bool(_PAID_LOGIN_RE.search(output))
+            if rc != 0 or paid_login or not parse_agy_login_status(output):
+                return _result(
+                    False,
+                    "api_key" if paid_login else "unauthenticated",
+                    "Refusing execution: 'agy login --status' must report 'Signed in as ...' with a Google account "
+                    f"(rc={rc}, got: {redact_secrets(output.strip())[:200]}). API key auth is blocked. Run 'agy login'.",
+                    "AUTH_REJECTED",
+                    details,
+                )
 
-        rc, output = await self._run_status_command(agy_bin, env, "models")
-        if rc != 0:
-            return _result(
-                False,
-                "plan_unverified",
-                f"Could not list the models of the current plan: 'agy models' failed "
-                f"(rc={rc}): {redact_secrets(output.strip())[:200]}",
-                "AUTH_REJECTED",
-                details,
-            )
-        plan_models = parse_agy_models(output)
+            rc, output = await self._run_status_command(agy_bin, env, "models")
+            if rc != 0:
+                return _result(
+                    False,
+                    "plan_unverified",
+                    f"Could not list the models of the current plan: 'agy models' failed "
+                    f"(rc={rc}): {redact_secrets(output.strip())[:200]}",
+                    "AUTH_REJECTED",
+                    details,
+                )
+            return parse_agy_models(output)
+
+        # The lock lets concurrent checks of both Gemini models share one lookup.
+        async with self._plan_lock:
+            cached = self._plan_cache
+            if cached and cached[1] == agy_bin and time.monotonic() < cached[0]:
+                plan_models = cached[2]
+            else:
+                generation = self._plan_cache_generation
+                found = await _lookup_plan()
+                # Failures are not kept, so that a fresh login is noticed at once.
+                if isinstance(found, AuthCheckResult):
+                    return found
+                plan_models = found
+                if generation == self._plan_cache_generation:
+                    self._plan_cache = (time.monotonic() + _PLAN_CACHE_SECONDS, agy_bin, plan_models)
         if model.model_id not in plan_models:
             return _result(
                 False,
