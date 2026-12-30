@@ -70,6 +70,12 @@ export interface ControlResponse {
 }
 
 export const api = {
+  setConcurrency: (max_concurrency: number) =>
+    fetchJson<{ max_concurrency: number; max_concurrency_limit: number; running: number }>("/api/system/concurrency", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_concurrency }),
+    }),
   getUpdates: (refresh = false) =>
     fetchJson<UpdatesResponse>(`/api/system/updates${refresh ? "?refresh=true" : ""}`),
   startUpgrade: () => fetchJson<UpgradeState>("/api/system/upgrade", { method: "POST" }),

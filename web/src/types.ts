@@ -246,6 +246,7 @@ export interface OverviewResponse {
   agents: {
     running: number;
     max_concurrency: number;
+    max_concurrency_limit?: number;
     max_concurrency_per_project: number;
     queued: number;
     rate_limited: number;
