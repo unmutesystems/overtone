@@ -365,6 +365,13 @@ class DispatcherStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_history
                     ON provider_quota_history(provider, bucket_id, observed_at);
 
+                -- Settings changed from the GUI that must survive a restart
+                CREATE TABLE IF NOT EXISTS runtime_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 -- User ON/OFF choices per catalog model; they win over `enabled` in the config file
                 """
                 + _MODEL_OVERRIDES_DDL
@@ -439,6 +446,22 @@ class DispatcherStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def get_runtime_setting(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM runtime_settings WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row["value"])
+
+    def set_runtime_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO runtime_settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value), utc_now_iso()),
+            )
+            self._conn.commit()
 
     def create_task(
         self,

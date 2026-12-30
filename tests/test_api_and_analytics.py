@@ -447,3 +447,49 @@ async def test_antigravity_auth_uses_the_adapter_only_with_an_enabled_agy_model(
     overview = await disp.get_overview()
     assert overview["provider_auth"]["antigravity"]["auth_method"] == "disabled"
     assert overview["warnings"] == []
+
+
+async def test_patch_concurrency_updates_every_report_and_notifies(tmp_path: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state", max_concurrency=4)
+    events = disp.subscribe()
+    async with asgi_client(disp) as client:
+        agents = (await client.get("/api/overview?check_auth=false")).json()["agents"]
+        assert (agents["max_concurrency"], agents["max_concurrency_limit"]) == (4, 20)
+
+        resp = await client.patch("/api/system/concurrency", json={"max_concurrency": 7})
+        assert resp.status_code == 200
+        assert resp.json() == {"max_concurrency": 7, "max_concurrency_limit": 20, "running": 0}
+        assert events.get_nowait() == {"kind": "orchestrator_updated"}
+
+        agents = (await client.get("/api/overview?check_auth=false")).json()["agents"]
+        assert agents["max_concurrency"] == 7
+        assert (await client.get("/api/usage?include_live_auth=false")).json()["max_concurrency"] == 7
+        assert (await client.get("/api/models?check_auth=false")).json()["max_concurrency"] == 7
+
+
+async def test_patch_concurrency_rejects_invalid_input_and_untrusted_origin(tmp_path: Path) -> None:
+    disp, _ = make_dispatcher(tmp_path / "state", max_concurrency=4)
+    events = disp.subscribe()
+    url = "/api/system/concurrency"
+    async with asgi_client(disp) as client:
+        for body in (
+            {"max_concurrency": 0},
+            {"max_concurrency": 21},
+            {"max_concurrency": -1},
+            {"max_concurrency": True},
+            {"max_concurrency": 2.5},
+            {"max_concurrency": "3"},
+            {"max_concurrency": None},
+            {"max_concurrency": 3, "extra": 1},
+            {},
+            [3],
+        ):
+            assert (await client.patch(url, json=body)).status_code == 400, body
+        assert (await client.patch(url, content=b"not json")).status_code == 400
+
+        resp = await client.patch(url, json={"max_concurrency": 3}, headers={"Origin": "http://evil.example"})
+        assert resp.status_code == 403
+
+    assert disp.max_concurrency == 4
+    assert disp.store.get_runtime_setting("max_concurrency") is None
+    assert events.empty()

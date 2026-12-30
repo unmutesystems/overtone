@@ -227,6 +227,17 @@ def create_http_app(
         data["updates"] = updates.summary()
         return JSONResponse(data)
 
+    async def api_patch_concurrency(request: Request) -> JSONResponse:
+        if not _is_trusted_request(request, cfg):
+            return _error_response(ValueError("FORBIDDEN_ORIGIN: untrusted Origin or Host."), 403)
+        try:
+            body = await _read_json_object(request)
+            if set(body) != {"max_concurrency"}:
+                raise ValueError("INVALID_REQUEST: body must be {\"max_concurrency\": <integer>}.")
+            return JSONResponse(disp.set_max_concurrency(body["max_concurrency"]))
+        except ValueError as exc:
+            return _error_response(exc, 413 if "TOO_LARGE" in str(exc) else 400)
+
     async def api_updates(request: Request) -> JSONResponse:
         if request.query_params.get("refresh", "").lower() in ("1", "true", "yes"):
             if not _is_trusted_request(request, cfg):
@@ -655,6 +666,7 @@ def create_http_app(
         Route("/manifest.webmanifest", _public_static("manifest.webmanifest", "application/manifest+json")),
         Route("/api/health", api_health),
         Route("/api/overview", api_overview),
+        Route("/api/system/concurrency", api_patch_concurrency, methods=["PATCH"]),
         Route("/api/system/updates", api_updates),
         Route("/api/system/upgrade", api_upgrade, methods=["POST"]),
         Route("/api/agents", api_agents),
