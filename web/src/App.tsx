@@ -14,6 +14,7 @@ import { Empty, ErrorBoundary, errorText, Icon, useThrottled } from "./component
 import { concerns, terminalStatus, type TerminalStatus } from "./components/terminalStatus";
 import "./components/nav-badges.css";
 import { useEventStream } from "./components/useEventStream";
+import { ConcurrencyMeter } from "./components/ConcurrencyMeter";
 import { useNotifications } from "./components/useNotifications";
 
 // xterm.js is only downloaded once the Terminals view is first opened.
@@ -120,7 +121,12 @@ function loadSeenIds(): Set<string> | null {
   return null;
 }
 
-function useArtifacts(view: Route["view"], upgrading: boolean) {
+type Notifications = ReturnType<typeof useNotifications>;
+
+function useArtifacts(
+  { view, artifact }: Route, upgrading: boolean, { enabled, notifyEvent }: Notifications,
+  go: ReturnType<typeof useRoute>[1],
+) {
   const [revision, setRevision] = useState(0);
   const reload = useCallback(() => setRevision((r) => r + 1), []);
   const [items, setItems] = useState<ArtifactSummary[] | null>(null);
@@ -147,12 +153,29 @@ function useArtifacts(view: Route["view"], upgrading: boolean) {
     return () => { stale = true; };
   }, [view, revision, retry]);
 
+  const previousIds = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!items) return;
+    const previous = previousIds.current;
+    previousIds.current = new Set(items.map(a => a.artifact_id));
+    if (!previous) return;
+    for (const a of items) {
+      const id = a.artifact_id;
+      if (previous.has(id) || a.archived_at || !a.requires_response || a.status !== "pending") continue;
+      notifyEvent({
+        id: `artifact:${id}`, title: "Artifact needs a response", body: a.title,
+        alwaysAllow: view !== "artifacts" || artifact !== id,
+        onClick: () => go({ view: "artifacts", artifact: id, agent: null }),
+      });
+    }
+  }, [items, view, artifact, notifyEvent, go]);
+
   // Publishes without the daemon emit no SSE event.
   useEffect(() => {
-    if (view !== "artifacts" && view !== "terminals") return;
-    const timer = window.setInterval(() => !document.hidden && reload(), 30_000);
+    if (!enabled && view !== "artifacts" && view !== "terminals") return;
+    const timer = window.setInterval(() => (enabled || !document.hidden) && reload(), 30_000);
     return () => window.clearInterval(timer);
-  }, [view, reload]);
+  }, [view, reload, enabled]);
 
   useEffect(() => {
     if (!seenIds) return;
@@ -192,7 +215,7 @@ function loadTerminalSeen(): Record<string, number> {
   }
 }
 
-function useTerminals(agents: AgentSummary[], active: boolean, selected: string | null) {
+function useTerminals(agents: AgentSummary[], active: boolean, selected: string | null, background: boolean) {
   const [unread, setUnread] = useState<HookNotification[]>([]);
   const [seenAt, setSeenAt] = useState(loadTerminalSeen);
   const [viewedId, setViewedId] = useState<string | null>(null);
@@ -216,7 +239,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
   }, []);
 
   const reload = useCallback(async () => {
-    if (document.hidden) return;
+    if (document.hidden && !background) return;
     const request = ++generation.current;
     try {
       const list = await api.getTerminals();
@@ -230,7 +253,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     } catch (e) {
       if (request === generation.current) setError(errorText(e));
     }
-  }, []);
+  }, [background]);
 
   useEffect(() => {
     reload();
@@ -260,7 +283,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
 
   useLayoutEffect(() => {
     if (!sessions) return;
-    const viewed = active && !document.hidden ? sessions.find((s) => s.terminal_id === viewedId) : undefined;
+    const viewed = active && !document.hidden && document.hasFocus() ? sessions.find((s) => s.terminal_id === viewedId) : undefined;
     const now = clock + clockSkew;
     const next = { ...seenAt };
     let changed = false;
@@ -300,7 +323,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     }
     return { statuses, readyCount, errorCount };
   }, [agents, sessions, clock, clockSkew, unread, seenAt]);
-  return { ...counts, viewedId, sessions, availablePresets, updateSessions, onView, setUnread, error, reload };
+  return { ...counts, unread, viewedId, sessions, availablePresets, updateSessions, onView, setUnread, error, reload };
 }
 
 function terminalLabel(s: TerminalSession) {
@@ -310,7 +333,8 @@ function terminalLabel(s: TerminalSession) {
 type TerminalArrival = { dot: TerminalStatus["dot"]; readySince: number };
 
 function useWaitingQueue(
-  { sessions, statuses, viewedId }: ReturnType<typeof useTerminals>,
+  { sessions, statuses, viewedId, unread }: ReturnType<typeof useTerminals>,
+  notifyEvent: Notifications["notifyEvent"],
   selectTerminal: (id: string) => void,
 ) {
   const notify = useToast();
@@ -322,7 +346,7 @@ function useWaitingQueue(
     let changed = arrivals.size !== sessions.length;
     for (const s of sessions) {
       const id = s.terminal_id;
-      const { dot } = statuses.get(id)!;
+      const { dot, reason } = statuses.get(id)!;
       const previous = arrivals.get(id);
       if (previous?.dot === dot) {
         next.set(id, previous);
@@ -331,6 +355,14 @@ function useWaitingQueue(
       changed = true;
       next.set(id, { dot, readySince: now });
       // A terminal’s first observation establishes its baseline.
+      // Hook-driven ready transitions already have their own desktop notification.
+      if (previous && (dot === "error" || (dot === "ready" && !unread.some(n => concerns(n, s))))) {
+        notifyEvent({
+          id: `terminal:${id}`, title: terminalLabel(s),
+          body: dot === "ready" ? "Ready for input" : reason ?? "Terminal error",
+          alwaysAllow: id !== viewedId, onClick: () => selectTerminal(id),
+        });
+      }
       if (previous && dot === "ready" && (id !== viewedId || document.hidden || !document.hasFocus())) {
         notify("info", `${terminalLabel(s)} is ready for input`, {
           label: "Open", onClick: () => selectTerminal(id),
@@ -338,7 +370,7 @@ function useWaitingQueue(
       }
     }
     if (changed) setArrivals(next);
-  }, [sessions, statuses, arrivals, viewedId, notify, selectTerminal]);
+  }, [sessions, statuses, arrivals, viewedId, unread, notifyEvent, notify, selectTerminal]);
 
   const waitingQueue = (sessions ?? []).flatMap(s => {
     const arrival = arrivals.get(s.terminal_id);
@@ -463,7 +495,6 @@ function Dashboard() {
     onClick: () => { if (available) void releases.upgrade(available); },
   }), [available, releases.upgrade]);
   useUpdatedToast(busy || updateAvailable ? undefined : version, releases.show);
-  const artifacts = useArtifacts(route.view, busy);
   useStatusToast(!busy && error && `Cannot connect to the Overtone API: ${error}${overview ? " (Showing the last available data)" : ""}`);
   useStatusToast(!busy && updateAvailable && "A new version of Overtone is available.", "info", updateAction);
   useStatusToast(!busy && !updateAvailable && !releases.checking && releases.data?.enabled !== false && !releases.error && !updates?.upgrading && !!available &&
@@ -485,9 +516,10 @@ function Dashboard() {
 
   const selectTerminal = useCallback((id: string | null) => go({ view: "terminals", terminal: id, agent: null }), [go]);
   const notifications = useNotifications(selectTerminal);
-  const terminals = useTerminals(agents, terminalsActive, route.terminal);
+  const artifacts = useArtifacts(route, busy, notifications, go);
+  const terminals = useTerminals(agents, terminalsActive, route.terminal, notifications.enabled);
   const { readyCount, errorCount } = terminals;
-  const waitingQueue = useWaitingQueue(terminals, selectTerminal);
+  const waitingQueue = useWaitingQueue(terminals, notifications.notifyEvent, selectTerminal);
   const next = waitingQueue[0];
   useStatusToast(!busy && terminals.error && `Could not load terminals: ${terminals.error}`);
 
@@ -560,7 +592,8 @@ function Dashboard() {
     onOrchestratorUpdated: structuralChange,
     onArtifactUpdated: artifacts.reload,
     onNotification: (n) => {
-      notifications.notify(n, readRoute().view !== "terminals");
+      const viewed = terminals.sessions?.find(s => s.terminal_id === terminals.viewedId);
+      notifications.notify(n, !viewed || !concerns(n, viewed));
       terminals.setUnread((list) => [...list.filter((u) => u.notification_id !== n.notification_id), n].slice(-UNREAD_LIMIT));
     },
     onReconnected: () => {
@@ -580,7 +613,7 @@ function Dashboard() {
   useEffect(() => {
     refresh();
     const onVisible = () => {
-      if (!document.hidden) refresh();
+      if (notifications.enabled || !document.hidden) refresh();
     };
     const timer = window.setInterval(onVisible, stream === "live" ? POLL_LIVE_MS : POLL_OFFLINE_MS);
     document.addEventListener("visibilitychange", onVisible);
@@ -588,7 +621,7 @@ function Dashboard() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [refresh, stream]);
+  }, [refresh, stream, notifications.enabled]);
 
   const openAgent = useCallback((id: string) => go({ agent: id }), [go]);
   const closeAgent = useCallback(() => go({ agent: null }), [go]);
@@ -640,9 +673,11 @@ function Dashboard() {
             </button>
           )}
           {overview && (
-            <span className="mono topbar-run" title="Running agents / concurrency limit">
-              {overview.agents.running}/{overview.agents.max_concurrency}
-            </span>
+            <ConcurrencyMeter agents={overview.agents} onSaved={(result) => {
+              // Ignore overview requests started before the change.
+              authRequest.current++;
+              setOverview(prev => prev && { ...prev, agents: { ...prev.agents, ...result } });
+            }} />
           )}
           <span className={`stream stream-${stream}`} role="status" title="/api/stream/events">
             <i />
@@ -661,26 +696,13 @@ function Dashboard() {
               title={
                 notifications.blocked
                   ? "Notifications are blocked in Chrome site settings"
-                  : "Show notifications when this tab is hidden or another view is open"
+                  : "Notify me when terminals or artifacts need attention"
               }
               onClick={notifications.toggle}
             >
               <Icon name={notifications.blocked ? "blocked" : "bell"} />
             </button>
           )}
-          <button
-            type="button"
-            className="btn btn-ghost icon-btn"
-            aria-label="Refresh"
-            title="Refresh data and authentication status"
-            onClick={() => {
-              checkAuth();
-              refreshAll();
-              artifacts.reload();
-            }}
-          >
-            <Icon name="refresh" />
-          </button>
         </span>
       </header>
       {releases.open && version && <ReleaseNotesModal releases={releases} version={version} />}

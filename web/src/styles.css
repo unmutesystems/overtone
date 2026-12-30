@@ -94,7 +94,24 @@ pre { margin: 0; }
 .topbar nav a:hover { color: var(--ink); }
 .topbar nav a[aria-current] { color: var(--ink); border-bottom-color: var(--accent); }
 .topbar-end { margin-left: auto; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-.topbar-run { color: var(--ink2); margin-right: 4px; font-variant-numeric: tabular-nums; }
+.concurrency { position: relative; display: flex; }
+.btn.concurrency-meter {
+  height: 32px; min-width: 34px; max-width: 94px; padding: 0 7px; gap: 2px;
+  border-radius: 7px; background: var(--s1); border-color: var(--line);
+}
+.concurrency-meter[aria-expanded="true"] { border-color: var(--accent); }
+.concurrency-meter i { flex: 0 1 5px; height: 16px; border-radius: 1px; background: var(--line2); }
+.concurrency-meter i.running { background: var(--run); }
+.concurrency-panel {
+  position: absolute; z-index: 21; top: calc(100% + 6px); right: 0;
+  display: grid; gap: 10px; width: min(204px, 94vw); padding: 14px;
+  background: var(--s1); color: var(--ink); border: 1px solid var(--line2);
+  border-radius: 10px; box-shadow: 0 8px 24px #0002;
+}
+.concurrency-stepper { display: flex; align-items: center; justify-content: space-between; font-size: 18px; }
+.concurrency-stepper output { font-variant-numeric: tabular-nums; }
+.concurrency-stepper .btn { font-size: 18px; }
+.concurrency-panel [role="status"] { color: var(--ink2); font-size: 12px; }
 .unread-count {
   margin-left: 5px; padding: 0 5px; border-radius: 10px; background: var(--limit); color: var(--bg);
   font: 650 11px/17px var(--sans);
@@ -915,10 +932,15 @@ details > .response-form { margin-top: 8px; }
 @media (max-width: 480px) {
   .topbar-end { gap: 4px; }
   .stream { font-size: 0; gap: 0; }
-  .topbar-run { display: none; }
+  .btn.concurrency-meter { max-width: 70px; gap: 1px; padding: 0 5px; }
+  .concurrency-panel { right: -76px; }
+  .topbar .brand { font-size: 0; gap: 0; }
+  .topbar .terminal-next { padding-inline: 6px; }
 }
 @media (max-width: 360px) {
   .topbar nav a { padding: 0 4px; }
+  .topbar .brand-lockup { flex-direction: column; gap: 0; }
+  .topbar .brand-version { min-height: 14px; padding: 0; }
   .term-legend { display: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
