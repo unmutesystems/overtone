@@ -40,7 +40,7 @@ Compared to single-vendor cloud workspaces (such as Claude Projects or cloud san
 
 ### Prerequisites
 - **OS**: Linux, macOS, or **WSL2** on Windows (uses native Linux PTYs)
-- **Tools**: `python3` (3.11+), `git`, `node` / `npm` (for building the Web UI)
+- **Tools**: `python3` (3.11+), `git` (`node` / `npm` only needed when building from source)
 - **Agent CLIs** (install whichever ones you use):
   - `agy` — Google Antigravity CLI
   - `claude` — Claude Code CLI (`claude.ai` subscription login)

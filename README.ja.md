@@ -41,7 +41,7 @@ Claude Projects のような単一ベンダー・クラウド完結型環境と�
 
 ### 前提環境
 - **OS**: Linux / macOS / Windows の **WSL2**（※Linux PTY を使用するため Windows は WSL2 内で実行）
-- **必須ツール**: `python3`（3.11+）、`git`、`node` / `npm`（Web UI ビルド用）
+- **必須ツール**: `python3`（3.11+）、`git`（`node` / `npm` はローカルソースからビルド時のみ必要）
 - **エージェント CLI**（使うものだけで OK）:
   - `agy` — Google Antigravity CLI
   - `claude` — Claude Code CLI（`claude.ai` サブスクリプションログイン）
