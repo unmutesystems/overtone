@@ -110,6 +110,32 @@ export interface AnalyticsRow extends TokenBreakdown {
   human_effort_minutes: number;
 }
 
+export interface QuotaHistoryPoint {
+  observed_at: string;
+  remaining_fraction: number;
+}
+
+export interface QuotaBurndownSeries {
+  provider: ProviderId;
+  label: string;
+  group_name: string;
+  bucket_id: string;
+  bucket_name: string;
+  window: string;
+  window_kind: "5h" | "7d" | "other";
+  window_seconds: number | null;
+  window_start: string | null;
+  reset_time: string | null;
+  current_remaining: number | null;
+  points: QuotaHistoryPoint[];
+}
+
+export interface QuotaHistoryResponse {
+  generated_at: string;
+  sample_interval_seconds: number;
+  series: QuotaBurndownSeries[];
+}
+
 export interface QuotaBucket {
   id: string;
   name: string;

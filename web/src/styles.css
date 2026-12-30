@@ -323,6 +323,17 @@ table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .model-editor input { flex: 1 1 100px; min-width: 0; color: var(--ink); }
 .provider-badge.ok { color: var(--run); border-color: light-dark(#8ac8af, #285541); }
 .provider-badge.ng { color: var(--fail); border-color: light-dark(#e2a3aa, #76303a); }
+.burndown-tabs { display: flex; gap: 4px; }
+.burndown-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+.burndown-card strong { font: 600 14px var(--mono); white-space: nowrap; }
+.burndown-plot {
+  display: block; width: calc(100% - 48px); height: 110px; margin: 20px 8px 22px 40px;
+  overflow: visible; fill: var(--ink2); font: 11px var(--mono);
+}
+.burndown-plot circle:hover { r: 4px; stroke: var(--s2); stroke-width: 1.5px; }
+.burndown-card .provider-badge.run { color: var(--run); }
+.burndown-card .provider-badge.limit { color: var(--limit); }
+.burndown-card .provider-badge.fail { color: var(--fail); }
 .quota { display: flex; flex-direction: column; gap: 12px; }
 .quota-group { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .quota-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; align-items: center; }
