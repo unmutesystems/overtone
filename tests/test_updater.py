@@ -284,6 +284,19 @@ def test_offline_or_unreleased_falls_back_to_bundled_changelog(cfg: DispatcherCo
         assert details["releases"] == updater.bundled_releases() != []
 
 
+def test_stale_cached_manifest_behind_current_version_merges_bundled_notes(
+    cfg: DispatcherConfig, cdn: ReleaseServer
+) -> None:
+    cdn.publish(version="0.2.0", releases=[{"version": "0.2.0", "notes": "Old"}])
+    checker = UpdateChecker(cfg)
+    checker.refresh()
+    # Installed version is newer than the cached manifest -> immediately stale & bundled notes appear.
+    assert checker.is_stale()
+    details = checker.details()
+    assert details["releases"][0]["version"] == __version__
+    assert details["latest"]["version"] == __version__
+
+
 def test_corrupt_cache_is_ignored(cfg: DispatcherConfig, cdn: ReleaseServer) -> None:
     cdn.publish()
     path = cfg.state_dir / "updates" / "check.json"

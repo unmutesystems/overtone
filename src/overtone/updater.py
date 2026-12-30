@@ -269,6 +269,10 @@ class UpdateChecker:
         attempted_at, jitter = cache.get("attempted_at"), cache.get("jitter")
         if not isinstance(attempted_at, (int, float)) or not isinstance(jitter, (int, float)):
             return True
+        cached_latest = ((cache.get("manifest") or {}).get("latest") or {}).get("version")
+        # After a local upgrade (e.g. install.sh or overtone upgrade), an older cached manifest is stale.
+        if is_newer(__version__, cached_latest):
+            return True
         # The jitter keeps installations from checking in lockstep.
         interval = max(self.cfg.updates.check_interval_seconds, MIN_CHECK_INTERVAL_SECONDS) * (1 + jitter)
         if cache.get("error"):
@@ -334,14 +338,29 @@ class UpdateChecker:
         }
 
     def details(self) -> dict[str, Any]:
-        """The /api/system/updates response. Without a manifest, the releases come from the bundled changelog."""
+        """The /api/system/updates response. Prepends newer bundled changelog entries if cached manifest lags behind."""
         cache = self._cache()
         manifest = cache.get("manifest") or {}
         state = read_upgrade_state(self.cfg)
+        latest = manifest.get("latest")
+        manifest_releases = manifest.get("releases") or []
+        if manifest_releases:
+            releases = list(manifest_releases)
+            cached_latest = latest.get("version") if isinstance(latest, dict) else None
+            if is_newer(__version__, cached_latest):
+                existing = {r["version"] for r in releases}
+                extra = [
+                    r for r in bundled_releases()
+                    if r["version"] not in existing and is_newer(r["version"], cached_latest)
+                ]
+                releases = sorted(extra + releases, key=lambda r: parse_version(r["version"]), reverse=True)
+                latest = next((r for r in releases if r["version"] == __version__), None) or latest
+        else:
+            releases = bundled_releases()
         return {
             **self.summary(),
-            "latest": manifest.get("latest"),
-            "releases": manifest.get("releases") or bundled_releases(),
+            "latest": latest,
+            "releases": releases,
             "upgrading": state["status"] == "running",
             "upgrade_state": state,
             "enabled": self.cfg.updates.enabled,
