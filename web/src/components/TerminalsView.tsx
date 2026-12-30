@@ -1,6 +1,7 @@
 import { useStatusToast, useToast } from "./toast";
 import { createPortal } from "react-dom";
 import { AttachmentsPane } from "./AttachmentsPane";
+import { DirectoryPickerModal } from "./DirectoryPickerModal";
 import { FileBrowserPane } from "./FileBrowserPane";
 import { TranscriptPane } from "./TranscriptPane";
 import { ArtifactDetail } from "./ArtifactsView";
@@ -294,6 +295,7 @@ export function TerminalsView({
     const saved = readPreference(PRESET_KEY) as TerminalPreset | null;
     return saved && PRESETS.includes(saved) ? saved : "agy";
   });
+  const [browsing, setBrowsing] = useState(false);
   const [cwd, setCwd] = useState(() => readPreference(CWD_KEY) ?? "");
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState("");
@@ -442,18 +444,21 @@ export function TerminalsView({
   );
 
   useEffect(() => {
-    if (!active || !launching) dismissMissingCwd();
+    if (!active || !launching) {
+      dismissMissingCwd();
+      setBrowsing(false);
+    }
   }, [active, launching, dismissMissingCwd]);
 
   useEffect(() => {
-    if (missingCwd === null || creating) return;
+    if (missingCwd === null || creating || browsing) return;
     const onKey = (e: KeyboardEvent) => {
       // Escape also cancels an IME conversion.
       if (e.key === "Escape" && !e.isComposing) dismissMissingCwd();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [missingCwd, creating, dismissMissingCwd]);
+  }, [missingCwd, creating, browsing, dismissMissingCwd]);
 
   const spawnTerminal = async (
     nextPreset: TerminalPreset,
@@ -823,19 +828,29 @@ export function TerminalsView({
               {launching && <h2>New Terminal</h2>}
             </header>
           )}
+          {launching && browsing && (
+            <DirectoryPickerModal initialPath={cwd.trim()} onClose={() => setBrowsing(false)}
+              onSelect={path => { changeCwd(path); setBrowsing(false); }} />
+          )}
           {launching && (
             <form className="term-launcher" onSubmit={create}>
               <fieldset>
                 <legend>Directory</legend>
-                <input
-                  type="text"
-                  aria-label="Directory"
-                  placeholder="Path (defaults to home directory)"
-                  list="term-cwd-options"
-                  spellCheck={false}
-                  value={cwd}
-                  onChange={(e) => changeCwd(e.target.value)}
-                />
+                <div className="term-directory">
+                  <input
+                    type="text"
+                    aria-label="Directory"
+                    placeholder="Path (defaults to home directory)"
+                    list="term-cwd-options"
+                    spellCheck={false}
+                    value={cwd}
+                    onChange={(e) => changeCwd(e.target.value)}
+                  />
+                  <button type="button" className="btn" disabled={creating} aria-haspopup="dialog"
+                    onClick={() => setBrowsing(true)}>
+                    <Icon name="folder" /> Browse
+                  </button>
+                </div>
                 <datalist id="term-cwd-options">
                   {cwdOptions.map((path) => (
                     <option key={path} value={path} />

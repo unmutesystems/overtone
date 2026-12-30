@@ -1028,3 +1028,63 @@ details > .response-form { margin-top: 8px; }
   .version-pill { margin-left: -5px; }
   .release-dialog[open] { max-height: calc(100dvh - 24px); }
 }
+
+/* New Terminal directory picker */
+.term-directory, .directory-body :is(header, .directory-bar, .directory-tools, form, footer, label) {
+  display: flex; align-items: center; gap: 8px;
+}
+.confirm.directory-picker {
+  width: min(680px, calc(100vw - 20px)); height: min(570px, calc(100dvh - 24px));
+  max-width: none; max-height: none; padding: 0; background: var(--s1);
+  box-shadow: 0 18px 64px #0003;
+}
+.directory-body {
+  min-height: 100%; height: 100%; display: flex; flex-direction: column;
+  gap: 12px; padding: 16px;
+}
+.directory-body > * { flex: none; }
+.directory-body header { justify-content: space-between; }
+.directory-body h2 { margin: 0; }
+.directory-body nav {
+  flex: 1; display: flex; align-items: center; overflow-x: auto;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 5px;
+}
+.directory-body nav button { padding: 6px 8px; white-space: pre; color: var(--ink2); }
+.directory-body nav button + button::before { content: "›"; margin-right: 12px; color: var(--ink3); }
+.directory-body nav [aria-current] { color: var(--accent); font-weight: 600; }
+.directory-body input[type="text"] {
+  flex: 1; min-width: 0; padding: 6px 10px; border-radius: 5px;
+  background: var(--bg); border: 1px solid var(--line2);
+}
+.directory-body label { gap: 4px; color: var(--ink2); cursor: pointer; }
+.directory-body input[type="checkbox"] { accent-color: var(--accent); }
+.directory-body [role] { overflow-wrap: anywhere; color: var(--limit); }
+.directory-body [role="alert"] { color: var(--fail); }
+.directory-list {
+  flex: 1; min-height: 110px; overflow: auto; border-block: 1px solid var(--line);
+  margin-inline: -16px; overscroll-behavior: contain;
+}
+.directory-list p { text-align: center; padding: 32px 12px; color: var(--ink3); }
+.directory-list button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 10px 16px; }
+.directory-list button:hover:enabled, .directory-body nav button:hover:enabled { background: var(--selected-bg); }
+.directory-list button:focus-visible, .directory-body nav button:focus-visible { outline-offset: -2px; }
+.directory-list button:enabled > svg { color: var(--accent); }
+.directory-list button:disabled, .directory-list b { color: var(--ink3); }
+.directory-list b { font: 18px/1 var(--sans); }
+.directory-list span { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
+.directory-list small {
+  display: inline-flex; align-items: center; gap: 4px; border-radius: 4px;
+  padding: 2px 6px; background: var(--s2); color: var(--ink2);
+}
+.directory-list .directory-git { font-family: var(--mono); color: var(--run); }
+.directory-body footer { justify-content: flex-end; }
+.directory-body footer div { flex: 1; min-width: 0; color: var(--ink2); }
+.directory-body code { display: block; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
+.directory-body footer span { font-size: 12px; color: var(--limit); }
+@media (max-width: 540px) {
+  .directory-body { gap: 8px; padding: 12px; }
+  .directory-list { margin-inline: -12px; }
+  .directory-body :is(.directory-tools, footer) { flex-wrap: wrap; justify-content: space-between; }
+  .directory-tools input[type="text"], .directory-body footer div { flex-basis: 100%; }
+  .directory-body .btn { min-height: 36px; padding-inline: 9px; }
+}
