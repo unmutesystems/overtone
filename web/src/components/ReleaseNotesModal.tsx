@@ -44,12 +44,13 @@ export function useReleaseNotes(build?: string | null) {
     if (!attempt && !checking && !error) void check();
   }, [attempt, checking, check, error]);
 
-  async function upgrade() {
-    if (!data?.latest_version || attempt) return;
+  const upgrade = useCallback(async (targetVersion?: string) => {
+    const target = targetVersion || data?.latest_version;
+    if (!target || attempt || checking || data?.enabled === false) return;
     setError("");
     setRestarting(false);
     setTimedOut(false);
-    setAttempt({ target: data.latest_version, build });
+    setAttempt({ target, build });
     try {
       const state = await api.startUpgrade();
       if (state.status === "failed") {
@@ -67,7 +68,7 @@ export function useReleaseNotes(build?: string | null) {
         setRestarting(true);
       }
     }
-  }
+  }, [attempt, build, checking, data]);
 
   useEffect(() => {
     if (!attempt) return;
@@ -159,7 +160,7 @@ export function ReleaseNotesModal({ releases, version }: { releases: Releases; v
             </div>
           ) : available ? (
             <div className="release-row release-banner">
-              <button className="btn btn-primary" disabled={!data.enabled || checking} onClick={upgrade}>
+              <button className="btn btn-primary" disabled={!data.enabled || checking} onClick={() => upgrade()}>
                 Update to {versionLabel(available)}
               </button>
               <ReleaseLink url={data.release_url || latest?.release_url} />

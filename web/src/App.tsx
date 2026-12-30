@@ -382,6 +382,62 @@ export function App() {
   return <ToastProvider><Dashboard /></ToastProvider>;
 }
 
+const SEEN_VERSION = "overtone.seen_version";
+
+// Match the daemon's SemVer ordering, including pre-releases and ignoring build metadata.
+function parseVersion(version: string) {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?(?:\+[A-Za-z0-9.-]+)?$/.exec(version.trim());
+  if (!match) return;
+  return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") };
+}
+
+type ParsedVersion = NonNullable<ReturnType<typeof parseVersion>>;
+
+function isNewer(current: ParsedVersion, seen: ParsedVersion) {
+  for (const [i, value] of current.core.entries()) {
+    if (value !== seen.core[i]) return value > seen.core[i];
+  }
+  if (!current.pre || !seen.pre) return !current.pre && !!seen.pre;
+  for (const [i, a] of current.pre.entries()) {
+    const b = seen.pre[i];
+    if (b === undefined) return true;
+    if (a === b) continue;
+    const numeric = /^\d+$/;
+    if (numeric.test(a) !== numeric.test(b)) return numeric.test(b);
+    return numeric.test(a) ? Number(a) > Number(b) : a > b;
+  }
+  return false;
+}
+
+function useUpdatedToast(version: string | undefined, show: () => void) {
+  const [pending, setPending] = useState<string>();
+  useEffect(() => {
+    if (!version) return;
+    const current = parseVersion(version);
+    if (!current) return;
+    try {
+      const seen = parseVersion(localStorage.getItem(SEEN_VERSION) ?? "");
+      if (!seen) localStorage.setItem(SEEN_VERSION, version);
+      else if (isNewer(current, seen)) setPending(version);
+    } catch { /* Storage may be unavailable. */ }
+  }, [version]);
+
+  const action = useMemo(() => {
+    function markSeen() {
+      setPending(undefined);
+      try {
+        if (pending) localStorage.setItem(SEEN_VERSION, pending);
+      } catch { /* Keep the dismissal for this session. */ }
+    }
+    return {
+      label: "View release notes",
+      onClick: () => { markSeen(); show(); },
+      onDismiss: markSeen,
+    };
+  }, [pending, show]);
+  useStatusToast(!!pending && pending === version && `Updated to ${versionLabel(pending)}.`, "info", action);
+}
+
 function Dashboard() {
   const theme = useTheme();
   const [route, go] = useRoute();
@@ -395,7 +451,6 @@ function Dashboard() {
   const reloadApp = useCallback(() => window.location.reload(), []);
   const updateAction = useMemo(() => ({ label: "Reload", onClick: reloadApp }), [reloadApp]);
   const releases = useReleaseNotes(overview?.ui_build);
-  const whatsNew = useMemo(() => ({ label: "What's new", onClick: releases.show }), [releases.show]);
   const details = useMemo(() => ({ label: "Details", onClick: releases.show }), [releases.show]);
   const summary = overview?.updates;
   const updates = releases.data && (!summary || (releases.data.checked_at ?? "") > (summary.checked_at ?? ""))
@@ -403,11 +458,16 @@ function Dashboard() {
   const version = overview?.version || updates?.current_version;
   const available = updates?.update_available && updates.latest_version;
   const busy = !!releases.status;
+  const install = useMemo(() => ({
+    label: "Install & restart",
+    onClick: () => { if (available) void releases.upgrade(available); },
+  }), [available, releases.upgrade]);
+  useUpdatedToast(busy || updateAvailable ? undefined : version, releases.show);
   const artifacts = useArtifacts(route.view, busy);
   useStatusToast(!busy && error && `Cannot connect to the Overtone API: ${error}${overview ? " (Showing the last available data)" : ""}`);
   useStatusToast(!busy && updateAvailable && "A new version of Overtone is available.", "info", updateAction);
-  useStatusToast(!busy && !updateAvailable && !releases.error && !updates?.upgrading && !!available &&
-    `Overtone ${versionLabel(available)} is available.`, "info", whatsNew);
+  useStatusToast(!busy && !updateAvailable && !releases.checking && releases.data?.enabled !== false && !releases.error && !updates?.upgrading && !!available &&
+    `Overtone ${versionLabel(available)} is available.`, "info", install);
   useStatusToast(!releases.open && releases.status, "info", releases.timedOut ? updateAction : details);
   useStatusToast(!releases.open && releases.error, "error", details);
 
@@ -536,17 +596,19 @@ function Dashboard() {
   return (
     <ActionsProvider onDone={refreshAll}>
       <header className="topbar">
-        <a className="brand" href="#/terminals">
-          <img src="/icon.svg?v=3" alt="" width="22" height="22" />
-          Overtone
-        </a>
-        {version && (
-          <button type="button" className="version-pill mono" aria-haspopup="dialog"
-            aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
-            title="Release Notes" onClick={releases.show}>
-            {versionLabel(version)}{available && <i aria-hidden="true" />}
-          </button>
-        )}
+        <div className="brand-lockup">
+          <a className="brand" href="#/terminals">
+            <img src="/icon.svg?v=3" alt="" width="22" height="22" />
+            Overtone
+          </a>
+          {version && (
+            <button type="button" className="brand-version mono" aria-haspopup="dialog"
+              aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
+              title="Release notes & updates" onClick={releases.show}>
+              {versionLabel(version)}{available && <i aria-hidden="true" />}
+            </button>
+          )}
+        </div>
         <nav aria-label="Views">
           {VIEWS.map((v) => (
             <a
