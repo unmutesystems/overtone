@@ -157,7 +157,15 @@ function CostOverview({ data }: { data: CostAnalyticsResponse }) {
   );
 }
 
-function QuotaAndCost({ overview, revision }: { overview: OverviewResponse; revision: number }) {
+interface AnalyticsProps {
+  overview: OverviewResponse;
+  revision: number;
+  modelRevision: number;
+  refreshAuth: () => Promise<void>;
+}
+
+function QuotaAndCost({ revision, ...authProps }: AnalyticsProps) {
+  const { overview } = authProps;
   const [data, setData] = useState<CostAnalyticsResponse | null>(null);
   const [error, setError, retry] = useLoadError();
   useStatusToast(error && `Could not load costs: ${error}`);
@@ -219,7 +227,7 @@ function QuotaAndCost({ overview, revision }: { overview: OverviewResponse; revi
           </details>
         )}
       </Panel>
-      <SubscriptionAuth overview={overview} />
+      <SubscriptionAuth {...authProps} />
       {data ? (
         <div className={loading ? "stack reloading" : "stack"}>
           <CostOverview data={data} />
@@ -229,7 +237,7 @@ function QuotaAndCost({ overview, revision }: { overview: OverviewResponse; revi
   );
 }
 
-export function AnalyticsView(props: { overview: OverviewResponse; revision: number }) {
+export function AnalyticsView(props: AnalyticsProps) {
   const [tab, setTab] = useState<"cost" | "storage">("cost");
   return (
     <div className="view">

@@ -3,7 +3,7 @@ import { useTheme } from "./components/theme";
 import { useLoadError, ToastProvider, useStatusToast, useToast } from "./components/toast";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import type { AgentSummary, ArtifactSummary, HookNotification, OverviewResponse, TelemetryEventItem, TerminalSession } from "./types";
+import type { AgentSummary, ArtifactSummary, HookNotification, OverviewResponse, TelemetryEventItem, TerminalsResponse, TerminalSession } from "./types";
 import { ActionsProvider } from "./components/actions";
 import { AgentDetailDrawer } from "./components/AgentDetailDrawer";
 import { AgentsView, DEFAULT_FILTERS, type AgentFilters } from "./components/AgentsView";
@@ -198,6 +198,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
   const [viewedId, setViewedId] = useState<string | null>(null);
   const [clock, setClock] = useState(Date.now);
   const [sessions, setSessions] = useState<TerminalSession[] | null>(null);
+  const [availablePresets, setAvailablePresets] = useState<TerminalsResponse["available_presets"]>();
   const [clockSkew, setClockSkew] = useState(0);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -221,6 +222,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
       const list = await api.getTerminals();
       if (request !== generation.current) return;
       setSessions(list.terminals);
+      setAvailablePresets(list.available_presets);
       const received = Date.now();
       setClock(received);
       setClockSkew(Date.parse(list.server_time) - received || 0);
@@ -298,7 +300,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     }
     return { statuses, readyCount, errorCount };
   }, [agents, sessions, clock, clockSkew, unread, seenAt]);
-  return { ...counts, viewedId, sessions, updateSessions, onView, setUnread, error, reload };
+  return { ...counts, viewedId, sessions, availablePresets, updateSessions, onView, setUnread, error, reload };
 }
 
 function terminalLabel(s: TerminalSession) {
@@ -429,8 +431,12 @@ function Dashboard() {
   const next = waitingQueue[0];
   useStatusToast(!busy && terminals.error && `Could not load terminals: ${terminals.error}`);
 
-  const loadOverview = useCallback(async (checkAuth: boolean) => {
-    const next = await api.getOverview(checkAuth);
+  const [modelRevision, setModelRevision] = useState(0);
+  const authRequest = useRef(0);
+  const loadOverview = useCallback(async (checkAuth: boolean, refresh = false) => {
+    const request = checkAuth ? ++authRequest.current : authRequest.current;
+    const next = await api.getOverview(checkAuth, refresh);
+    if (request !== authRequest.current) return;
     if (next.ui_build) {
       if (initialUiBuild.current === null) initialUiBuild.current = next.ui_build;
       else if (next.ui_build !== initialUiBuild.current) setUpdateAvailable(true);
@@ -490,6 +496,7 @@ function Dashboard() {
       setAgents((list) => list.map((a) => (a.task_id === taskId ? { ...a, status } : a)));
       structuralChange();
     },
+    onModelsUpdated: () => setModelRevision(r => r + 1),
     onOrchestratorUpdated: structuralChange,
     onArtifactUpdated: artifacts.reload,
     onNotification: (n) => {
@@ -497,6 +504,7 @@ function Dashboard() {
       terminals.setUnread((list) => [...list.filter((u) => u.notification_id !== n.notification_id), n].slice(-UNREAD_LIMIT));
     },
     onReconnected: () => {
+      setModelRevision(r => r + 1);
       structuralChange();
       artifacts.reload();
     },
@@ -620,6 +628,7 @@ function Dashboard() {
             <Suspense fallback={terminalsActive && <Empty>Loading…</Empty>}>
               <TerminalsView
                 sessions={terminals.sessions}
+                availablePresets={terminals.availablePresets}
                 updateSessions={terminals.updateSessions}
                 statuses={terminals.statuses}
                 error={terminals.error}
@@ -671,7 +680,8 @@ function Dashboard() {
           ) : route.view === "orchestration" ? (
             <OrchestrationView revision={revision} agents={agents} selected={route.agent} onOpen={openAgent} />
           ) : (
-            <AnalyticsView overview={overview} revision={revision} />
+            <AnalyticsView overview={overview} revision={revision} modelRevision={modelRevision}
+              refreshAuth={() => loadOverview(true, true)} />
           )}
         </ErrorBoundary>
       </main>

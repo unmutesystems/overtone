@@ -11,7 +11,10 @@ import type {
   CostAnalyticsResponse,
   OrchestrationGraph,
   OrchestrationQuery,
+  ModelEntry,
+  ModelsResponse,
   OverviewResponse,
+  TerminalsResponse,
   UpdatesResponse,
   UpgradeState,
   DirectoryListing,
@@ -70,8 +73,20 @@ export const api = {
     fetchJson<UpdatesResponse>(`/api/system/updates${refresh ? "?refresh=true" : ""}`),
   startUpgrade: () => fetchJson<UpgradeState>("/api/system/upgrade", { method: "POST" }),
   /** `checkAuth=false` skips the `claude auth status` subprocess; the response then has no auth info. */
-  getOverview: (checkAuth = true) =>
-    fetchJson<OverviewResponse>(`/api/overview${checkAuth ? "" : "?check_auth=false"}`),
+  getOverview: (includeLiveAuth = true, refresh = false) => {
+    const query = new URLSearchParams({ include_live_auth: String(includeLiveAuth) });
+    if (!includeLiveAuth) query.set("check_auth", "false"); // Older daemons
+    if (refresh) query.set("refresh", "true");
+    return fetchJson<OverviewResponse>(`/api/overview?${query}`);
+  },
+  getModels: (refresh = false) =>
+    fetchJson<ModelsResponse>(`/api/models?check_auth=true&refresh=${refresh}`),
+  setModelEnabled: (name: string, enabled: boolean) =>
+    fetchJson<ModelEntry>(`/api/models/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    }),
   getAgents: (params?: { status?: string; model?: string; project?: string; limit?: number }) => {
     const q = new URLSearchParams();
     if (params?.status) q.set("status", params.status);
@@ -164,7 +179,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ parent, name }),
     }),
-  getTerminals: () => fetchJson<{ count: number; terminals: TerminalSession[]; server_time: string }>("/api/terminals"),
+  getTerminals: () => fetchJson<TerminalsResponse>("/api/terminals"),
   getTerminalFile: (terminalId: string, path: string, signal: AbortSignal) =>
     fetchJson<TerminalFile>(
       `/api/terminals/${encodeURIComponent(terminalId)}/file/meta?path=${encodeURIComponent(path)}`, { signal }

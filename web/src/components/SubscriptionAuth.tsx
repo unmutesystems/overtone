@@ -1,16 +1,99 @@
-import { formatTime } from "../api";
-import type { OverviewResponse } from "../types";
+import { useEffect, useRef, useState } from "react";
+import { api, formatTime } from "../api";
+import type { ModelEntry, ModelsResponse, OverviewResponse } from "../types";
 import { BrandLogo } from "./BrandLogo";
 import { PROVIDERS } from "./QuotaPanel";
-import { Empty, Panel, toText } from "./shared";
+import { Empty, errorText, Panel, toText } from "./shared";
+import { useToast } from "./toast";
 
-export function SubscriptionAuth({ overview }: { overview: OverviewResponse }) {
+const providerKeys = { antigravity: "agy_cli", claude: "claude_code", codex: "codex_cli" };
+
+export function SubscriptionAuth({ overview, modelRevision, refreshAuth }: {
+  overview: OverviewResponse;
+  modelRevision: number;
+  refreshAuth: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const [data, setData] = useState<ModelsResponse>();
+  const [saving, setSaving] = useState<{ name: string; enabled: boolean } | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const loadedRevision = useRef<number | null>(null);
+
+  // Queue stream updates during writes so an older snapshot cannot undo a toggle.
+  useEffect(() => {
+    if (saving || refreshing || loadedRevision.current === modelRevision) return;
+    let cancelled = false;
+    api.getModels().then(result => {
+      if (cancelled) return;
+      loadedRevision.current = modelRevision;
+      setData(result);
+    }).catch(e => {
+      if (!cancelled) toast("error", `Could not load models: ${errorText(e)}`);
+    });
+    return () => { cancelled = true; };
+  }, [modelRevision, saving, refreshing, toast]);
+
+  async function refresh() {
+    setRefreshing(true);
+    const results = await Promise.allSettled([
+      api.getModels(true).then(result => {
+        loadedRevision.current = modelRevision;
+        setData(result);
+      }),
+      refreshAuth(),
+    ]);
+    setRefreshing(false);
+    for (const result of results) {
+      if (result.status === "rejected") toast("error", `Could not refresh auth: ${errorText(result.reason)}`);
+    }
+  }
+
+  async function toggle(name: string, enabled: boolean) {
+    setSaving({ name, enabled });
+    try {
+      const updated = await api.setModelEnabled(name, enabled);
+      setData(prev => prev && {
+        ...prev, models: prev.models.map(model => model.name === name ? updated : model),
+      });
+    } catch (e) {
+      toast("error", `Could not update ${name}: ${errorText(e)}`);
+    } finally {
+      setSaving(null);
+    }
+  }
+
+  function modelRow(model: ModelEntry) {
+    const pending = saving?.name === model.name;
+    const enabled = pending ? saving.enabled : model.enabled;
+    const blocked = model.billing_mode !== "subscription" && !data?.billing_policy?.allow_paid_api;
+    const unavailable = enabled && (model.auth_status?.ok === false || model.available === false);
+    return (
+      <label key={model.name} className="model-row" title={blocked ? "Paid API is disabled by billing policy" : model.auth_status?.reason}>
+        <input type="checkbox" checked={enabled} disabled={blocked || !!saving || refreshing}
+          onChange={event => toggle(model.name, event.target.checked)} />
+        <span>
+          <span className="mono">{model.name}</span>
+          <small>{model.role}</small>
+        </span>
+        {pending ? <span role="status" className="note">Saving…</span> :
+          blocked ? <span className="note">Paid API disabled</span> :
+          unavailable && <span className="provider-badge ng">Unavailable</span>}
+      </label>
+    );
+  }
+
+  const models = data?.models ?? [];
+  const paid = models.filter(model => model.billing_mode !== "subscription");
   const policy = overview.billing_policy;
   const flag = (on: boolean) => <b className={on ? "" : "dim"}>{on ? "ON" : "OFF"}</b>;
 
   return (
     <>
-      <Panel title="Subscription Auth">
+      <Panel title="Subscription Auth" actions={
+        <button type="button" className="btn btn-sm" disabled={refreshing || !!saving} onClick={refresh}>
+          {refreshing ? "Refreshing…" : "Refresh auth"}
+        </button>
+      }>
         <div className="provider-grid">
           {PROVIDERS.map(({ id, label }) => {
             const auth = overview.provider_auth?.[id] ?? (id === "claude" ? overview.claude_subscription_auth : null);
@@ -39,10 +122,18 @@ export function SubscriptionAuth({ overview }: { overview: OverviewResponse }) {
                 ) : (
                   <Empty>Authentication status unavailable.</Empty>
                 )}
+                {models.filter(model => model.provider === providerKeys[id] && model.billing_mode === "subscription")
+                  .map(modelRow)}
               </section>
             );
           })}
         </div>
+        {paid.length > 0 && (
+          <details className="paid-models">
+            <summary>Paid API models ({paid.length})</summary>
+            {paid.map(modelRow)}
+          </details>
+        )}
       </Panel>
 
       <Panel title="Billing Policy">

@@ -312,6 +312,15 @@ table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   font: 600 11px var(--mono); padding: 2px 7px; border-radius: 10px;
   color: var(--prep); background: var(--s1); border: 1px solid var(--line2);
 }
+.model-row {
+  display: flex; align-items: center; gap: 8px; padding-top: 9px; border-top: 1px solid var(--line2);
+  overflow-wrap: anywhere; cursor: pointer;
+}
+.model-row > span:first-of-type { flex: 1; min-width: 0; }
+.model-row small { display: block; margin-top: 3px; font-size: 11px; color: var(--ink2); }
+.model-row input { width: 16px; height: 16px; flex: none; accent-color: var(--accent); cursor: inherit; }
+.model-row:has(:disabled) { cursor: not-allowed; }
+.paid-models, .paid-models .model-row { margin-top: 10px; }
 .provider-badge.ok { color: var(--run); border-color: light-dark(#8ac8af, #285541); }
 .provider-badge.ng { color: var(--fail); border-color: light-dark(#e2a3aa, #76303a); }
 .quota { display: flex; flex-direction: column; gap: 12px; }
@@ -772,6 +781,9 @@ details > .response-form { margin-top: 8px; }
 .term-rename { height: 22px; padding: 0 5px; }
 .term-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 .term-presets button { flex: 1; padding: 7px 10px; text-align: center; font-family: var(--mono); color: var(--ink2); border: 1px solid var(--line2); border-radius: 6px; }
+.term-presets button:disabled { color: var(--ink3); border-style: dashed; }
+.term-presets button:disabled .brand-logo { opacity: 0.55; }
+.term-presets small { display: block; margin-top: 3px; font: 11px var(--sans); }
 .term-presets button[aria-pressed="true"] { color: var(--accent); background: var(--selected-bg); border-color: var(--accent); }
 .term-mkdir {
   display: flex; flex-direction: column; flex: none; gap: 10px; width: 100%; padding: 10px 12px;

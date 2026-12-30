@@ -153,6 +153,32 @@ export interface ProviderAuth {
   account?: string | null;
 }
 
+export interface ModelEntry {
+  name: string;
+  provider: string;
+  model_id: string;
+  canonical_model_id: string;
+  role: string;
+  effort: string | null;
+  enabled: boolean;
+  config_enabled?: boolean;
+  overridden?: boolean;
+  billing_mode: string;
+  available?: boolean;
+  auth_status?: Pick<ProviderAuth, "ok" | "auth_method" | "billing_mode" | "reason" | "details"> & {
+    error_code?: string | null;
+  } | null;
+}
+
+export interface ModelsResponse {
+  models: ModelEntry[];
+  available_models: string[];
+  max_concurrency: number;
+  max_concurrency_per_project: number;
+  max_concurrency_limit: number;
+  billing_policy: Pick<OverviewResponse["billing_policy"], "prefer_subscription" | "allow_paid_api" | "allow_auto_fallback_to_paid">;
+}
+
 export interface ReleaseEntry {
   version: string;
   tag: string;
@@ -448,6 +474,13 @@ export interface TerminalUploadItem {
   terminal_id?: string | null;
   project_name?: string | null;
   terminal_title?: string | null;
+}
+
+export interface TerminalsResponse {
+  count: number;
+  terminals: TerminalSession[];
+  server_time: string;
+  available_presets?: Record<TerminalPreset, { installed: boolean; binary: string }>;
 }
 
 export interface TerminalSession {

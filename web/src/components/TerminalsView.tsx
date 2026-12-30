@@ -11,7 +11,7 @@ import { SplitHandle } from "./SplitHandle";
 import { BrandLogo } from "./BrandLogo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { api, ApiError } from "../api";
-import type { AgentSummary, ArtifactSummary, TerminalPreset, TerminalSession } from "../types";
+import type { AgentSummary, ArtifactSummary, TerminalPreset, TerminalsResponse, TerminalSession } from "../types";
 import { CopyButton, Empty, errorText, Icon, readPreference, savePreference, SidebarToggle, useSidebar } from "./shared";
 import { DOTS, trimSlash, type Dot, type TerminalStatus } from "./terminalStatus";
 import { TerminalPane, type TerminalHandle } from "./TerminalPane";
@@ -19,6 +19,20 @@ import { delivery, shellPrompt, type ShellOutput } from "./shellWriteback";
 
 const PRESETS: TerminalPreset[] = ["agy", "claude", "codex", "shell"];
 const PRESET_LABELS = { agy: "Antigravity", claude: "Claude", codex: "Codex", shell: "Shell" };
+
+function launchError(error: unknown, preset: TerminalPreset, binary?: string) {
+  const message = errorText(error);
+  const prefix = message.match(/^(?:HTTP \d{3}:\s*)?([A-Z][A-Z0-9_]*):\s*/);
+  const detail = message.slice(prefix?.[0].length ?? 0);
+  if (prefix?.[1] === "TERMINAL_COMMAND_NOT_FOUND" ||
+      (error instanceof ApiError && error.code === "TERMINAL_COMMAND_NOT_FOUND")) {
+    const command = detail.match(/^['"`]([^'"`]+)['"`]/)?.[1];
+    const label = preset === "shell" ? "Shell" : `${PRESET_LABELS[preset]} CLI`;
+    return `${label} (${binary || command || preset}) is not installed on this host.`;
+  }
+  if (prefix) return detail || "Could not create terminal.";
+  return `Could not create terminal: ${message}`;
+}
 
 type RowLabel = { title: string; subtitle?: string; hideBranch?: boolean; hidePreset?: boolean };
 
@@ -267,6 +281,7 @@ function ArtifactToggle({ link, narrow, open, toggle }: {
 
 export function TerminalsView({
   sessions,
+  availablePresets,
   updateSessions,
   statuses,
   error,
@@ -279,6 +294,7 @@ export function TerminalsView({
   onView,
 }: {
   sessions: TerminalSession[] | null;
+  availablePresets?: TerminalsResponse["available_presets"];
   updateSessions: (update: (list: TerminalSession[] | null) => TerminalSession[] | null) => void;
   statuses: ReadonlyMap<string, TerminalStatus>;
   error: string;
@@ -291,10 +307,13 @@ export function TerminalsView({
   onView: (id: string | null) => void;
 }) {
   const sidebar = useSidebar("terminals");
-  const [preset, setPreset] = useState<TerminalPreset>(() => {
+  const [preferredPreset, setPreset] = useState<TerminalPreset>(() => {
     const saved = readPreference(PRESET_KEY) as TerminalPreset | null;
     return saved && PRESETS.includes(saved) ? saved : "agy";
   });
+  const preset = availablePresets?.[preferredPreset]?.installed === false
+    ? PRESETS.find(p => availablePresets[p]?.installed === true)
+    : preferredPreset;
   const [browsing, setBrowsing] = useState(false);
   const [cwd, setCwd] = useState(() => readPreference(CWD_KEY) ?? "");
   const [creating, setCreating] = useState(false);
@@ -500,7 +519,7 @@ export function TerminalsView({
     } catch (e) {
       const path = e instanceof ApiError && e.code === "CWD_NOT_FOUND" ? e.payload.cwd : undefined;
       if (typeof path === "string" && onMissingCwd?.(path)) return false;
-      toast("error", `Could not create terminal: ${errorText(e)}`);
+      toast("error", launchError(e, nextPreset, availablePresets?.[nextPreset]?.binary));
       return false;
     } finally {
       setCreating(false);
@@ -518,6 +537,7 @@ export function TerminalsView({
 
   const create = async (event: FormEvent) => {
     event.preventDefault();
+    if (!preset) return;
     savePreference(PRESET_KEY, preset);
     savePreference(CWD_KEY, cwd);
     dismissMissingCwd();
@@ -531,6 +551,7 @@ export function TerminalsView({
   };
 
   const createDirectory = async (path: string) => {
+    if (!preset) return;
     savePreference(PRESET_KEY, preset);
     const launched = await spawnTerminal(preset, path, title, { createCwd: true });
     dismissMissingCwd();
@@ -880,11 +901,17 @@ export function TerminalsView({
               <fieldset>
                 <legend>Agent / Shell</legend>
                 <div className="term-presets">
-                  {PRESETS.map((p) => (
-                    <button key={p} type="button" aria-pressed={preset === p} onClick={() => setPreset(p)}>
-                      <BrandLogo name={p} />{p}
-                    </button>
-                  ))}
+                  {PRESETS.map((p) => {
+                    const missing = availablePresets?.[p]?.installed === false;
+                    return (
+                      <button key={p} type="button" aria-pressed={preset === p} disabled={missing}
+                        title={missing ? `${availablePresets[p].binary} — Not installed` : undefined}
+                        onClick={() => setPreset(p)}>
+                        <BrandLogo name={p} />{p}
+                        {missing && <small>Not installed</small>}
+                      </button>
+                    );
+                  })}
                 </div>
               </fieldset>
               <fieldset>
@@ -902,7 +929,7 @@ export function TerminalsView({
                 <div className="term-mkdir" role="alert">
                   <p>Directory does not exist: <code>{missingCwd}</code></p>
                   <div>
-                    <button type="button" className="btn btn-primary" disabled={creating}
+                    <button type="button" className="btn btn-primary" disabled={creating || !preset}
                       onClick={() => createDirectory(missingCwd)}>
                       Create &amp; launch
                     </button>
@@ -910,7 +937,7 @@ export function TerminalsView({
                   </div>
                 </div>
               )}
-              <button type="submit" className="btn btn-primary term-start" disabled={creating}>
+              <button type="submit" className="btn btn-primary term-start" disabled={creating || !preset}>
                 {creating ? "Starting…" : "Start"}
               </button>
             </form>
