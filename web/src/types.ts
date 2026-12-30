@@ -159,6 +159,7 @@ export interface ModelEntry {
   model_id: string;
   canonical_model_id: string;
   role: string;
+  config_role?: string;
   effort: string | null;
   enabled: boolean;
   config_enabled?: boolean;

@@ -15,9 +15,28 @@ export function SubscriptionAuth({ overview, modelRevision, refreshAuth }: {
 }) {
   const toast = useToast();
   const [data, setData] = useState<ModelsResponse>();
-  const [saving, setSaving] = useState<{ name: string; enabled: boolean } | null>(null);
+  const [saving, setSaving] = useState<{ name?: string; enabled?: boolean } | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const editTrigger = useRef<HTMLButtonElement | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const loadedRevision = useRef<number | null>(null);
+
+  const busy = refreshing || !!saving;
+  const models = data?.models ?? [];
+  const allowPaid = data?.billing_policy?.allow_paid_api;
+
+  useEffect(() => {
+    if (editing !== null && !models.some(m => m.name === editing && (m.billing_mode === "subscription" || allowPaid))) {
+      setEditing(null);
+    }
+  }, [editing, models, allowPaid]);
+
+  useEffect(() => {
+    if (editing === null) {
+      editTrigger.current?.focus();
+      editTrigger.current = null;
+    }
+  }, [editing]);
 
   // Queue stream updates during writes so an older snapshot cannot undo a toggle.
   useEffect(() => {
@@ -48,13 +67,14 @@ export function SubscriptionAuth({ overview, modelRevision, refreshAuth }: {
     }
   }
 
-  async function toggle(name: string, enabled: boolean) {
-    setSaving({ name, enabled });
+  async function update(name: string, patch: { enabled: boolean } | { role: string }) {
+    setSaving({ name, ...patch });
     try {
-      const updated = await api.setModelEnabled(name, enabled);
+      const updated = await api.updateModel(name, patch);
       setData(prev => prev && {
         ...prev, models: prev.models.map(model => model.name === name ? updated : model),
       });
+      if ("role" in patch) setEditing(null);
     } catch (e) {
       toast("error", `Could not update ${name}: ${errorText(e)}`);
     } finally {
@@ -62,27 +82,71 @@ export function SubscriptionAuth({ overview, modelRevision, refreshAuth }: {
     }
   }
 
+  async function reset(name?: string) {
+    setSaving({ name });
+    try {
+      const result = await api.resetModels(name);
+      setData(prev => prev && { ...prev, models: result.models });
+      // Reload with auth checks even if the SSE event never arrives.
+      loadedRevision.current = null;
+      if (name === undefined || editing === name) setEditing(null);
+    } catch (e) {
+      toast("error", `Could not reset ${name ?? "models"}: ${errorText(e)}`);
+    } finally {
+      setSaving(null);
+    }
+  }
+
   function modelRow(model: ModelEntry) {
-    const pending = saving?.name === model.name;
-    const enabled = pending ? saving.enabled : model.enabled;
-    const blocked = model.billing_mode !== "subscription" && !data?.billing_policy?.allow_paid_api;
+    const { name, role } = model;
+    const pending = saving?.name === name;
+    const enabled = pending ? saving.enabled ?? model.enabled : model.enabled;
+    const blocked = model.billing_mode !== "subscription" && !allowPaid;
     const unavailable = enabled && (model.auth_status?.ok === false || model.available === false);
+    const isEditing = editing === name && !blocked;
     return (
-      <label key={model.name} className="model-row" title={blocked ? "Paid API is disabled by billing policy" : model.auth_status?.reason}>
-        <input type="checkbox" checked={enabled} disabled={blocked || !!saving || refreshing}
-          onChange={event => toggle(model.name, event.target.checked)} />
-        <span>
-          <span className="mono">{model.name}</span>
-          <small>{model.role}</small>
-        </span>
-        {pending ? <span role="status" className="note">Saving…</span> :
-          blocked ? <span className="note">Paid API disabled</span> :
-          unavailable && <span className="provider-badge ng">Unavailable</span>}
-      </label>
+      <div key={name} className="model-row">
+        <div className="model-controls" title={blocked ? "Paid API is disabled by billing policy" : model.auth_status?.reason}>
+          <label className="mono">
+            <input type="checkbox" checked={enabled} disabled={blocked || busy}
+              onChange={event => update(name, { enabled: event.target.checked })} />
+            {name}
+          </label>
+          {pending ? <span role="status" className="note">Saving…</span> :
+            blocked ? <span className="note">Paid API disabled</span> :
+            unavailable && <span className="provider-badge ng">Unavailable</span>}
+          {model.overridden && (
+            <button type="button" className="btn btn-xs btn-ghost" disabled={blocked || busy}
+              aria-label={`Reset ${name}`} title="Restore enabled setting and role from config.yaml" onClick={() => reset(name)}>Reset</button>
+          )}
+        </div>
+        <button type="button" className="model-role" hidden={isEditing}
+          disabled={blocked || busy || editing !== null} title={blocked ? "Paid API is disabled by billing policy" : "Edit routing role"}
+          aria-label={`Edit routing role for ${name}: ${role}`}
+          onClick={event => { editTrigger.current = event.currentTarget; setEditing(name); }}>
+          {role || "Add role"}
+        </button>
+        {isEditing && (
+          <form className="model-editor" onSubmit={event => {
+            event.preventDefault();
+            if (!busy) update(name, { role: String(new FormData(event.currentTarget).get("role")) });
+          }} onKeyDown={event => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing && !busy) {
+              event.preventDefault();
+              event.stopPropagation();
+              setEditing(null);
+            }
+          }}>
+            <input type="text" name="role" aria-label={`Routing role for ${name}`} autoFocus
+              defaultValue={role} placeholder={model.config_role} readOnly={busy} />
+            <button className="btn btn-xs btn-primary" disabled={busy}>Save</button>
+            <button type="button" className="btn btn-xs" disabled={busy} onClick={() => setEditing(null)}>Cancel</button>
+          </form>
+        )}
+      </div>
     );
   }
 
-  const models = data?.models ?? [];
   const paid = models.filter(model => model.billing_mode !== "subscription");
   const policy = overview.billing_policy;
   const flag = (on: boolean) => <b className={on ? "" : "dim"}>{on ? "ON" : "OFF"}</b>;
@@ -90,9 +154,15 @@ export function SubscriptionAuth({ overview, modelRevision, refreshAuth }: {
   return (
     <>
       <Panel title="Subscription Auth" actions={
-        <button type="button" className="btn btn-sm" disabled={refreshing || !!saving} onClick={refresh}>
-          {refreshing ? "Refreshing…" : "Refresh auth"}
-        </button>
+        <span className="model-actions">
+          <button type="button" className="btn btn-sm" disabled={busy || !models.some(m => m.overridden)}
+            title="Restore enabled settings and roles for all models from config.yaml" onClick={() => reset()}>
+            {saving && saving.name === undefined ? "Resetting…" : "Reset to defaults"}
+          </button>
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={refresh}>
+            {refreshing ? "Refreshing…" : "Refresh auth"}
+          </button>
+        </span>
       }>
         <div className="provider-grid">
           {PROVIDERS.map(({ id, label }) => {

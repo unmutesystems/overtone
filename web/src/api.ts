@@ -81,11 +81,18 @@ export const api = {
   },
   getModels: (refresh = false) =>
     fetchJson<ModelsResponse>(`/api/models?check_auth=true&refresh=${refresh}`),
-  setModelEnabled: (name: string, enabled: boolean) =>
+  setModelEnabled: (name: string, enabled: boolean) => api.updateModel(name, { enabled }),
+  updateModel: (name: string, patch: { enabled?: boolean; role?: string | null }) =>
     fetchJson<ModelEntry>(`/api/models/${encodeURIComponent(name)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify(patch),
+    }),
+  resetModels: (model?: string) =>
+    fetchJson<{ reset: true; models: ModelEntry[] }>("/api/models/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model }),
     }),
   getAgents: (params?: { status?: string; model?: string; project?: string; limit?: number }) => {
     const q = new URLSearchParams();
