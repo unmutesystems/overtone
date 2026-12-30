@@ -299,7 +299,20 @@ class AgyCliAdapter(AgentAdapter):
             "permissions": {"deny": deny},
         }
 
+    _EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+
+    @classmethod
+    def _resolve_model_and_effort(cls, model_id: str, effort: str | None) -> tuple[str, str | None]:
+        """Resolve agy --model and --effort without triggering '--model X conflicts with --effort=Y'."""
+        if not effort:
+            return model_id, None
+        for suffix in cls._EFFORT_SUFFIXES:
+            if model_id.endswith(suffix):
+                return f"{model_id[: -len(suffix)]}-{effort}", None
+        return model_id, effort
+
     def _build_command(self, agy_bin: str, spec: TaskSpec, model: ModelConfig) -> list[str]:
+        resolved_model, resolved_effort = self._resolve_model_and_effort(model.model_id, spec.effort)
         cmd = [
             agy_bin,
             "--no-server",
@@ -308,16 +321,15 @@ class AgyCliAdapter(AgentAdapter):
             "--output-format",
             "stream-json",
             "--model",
-            model.model_id,
+            resolved_model,
             "--disable-slash-commands",
             "--settings",
             json.dumps(self._build_settings(spec)),
         ]
         if spec.read_only:
             cmd.extend(["--mode", "plan"])
-        # The model ID already implies a reasoning level, so only an explicit request overrides it.
-        if spec.effort:
-            cmd.extend(["--effort", spec.effort])
+        if resolved_effort:
+            cmd.extend(["--effort", resolved_effort])
         if self.config.agy_cli.sandbox:
             cmd.append("--sandbox")
         return cmd

@@ -278,16 +278,16 @@ def test_model_list_parsing() -> None:
 
 
 @pytest.mark.parametrize(
-    ("spec", "sandbox", "deny", "extra"),
+    ("spec", "sandbox", "deny", "extra", "expected_model"),
     [
-        ({}, False, ["mcp(*)"], []),
-        ({"allow_mcp": True}, False, ["mcp(overtone/*)"], []),
-        ({"read_only": True}, False, ["mcp(*)", "write_file(*)", "command(*)"], ["--mode", "plan"]),
-        ({"effort": "low"}, True, ["mcp(*)"], ["--effort", "low", "--sandbox"]),
+        ({}, False, ["mcp(*)"], [], NEON),
+        ({"allow_mcp": True}, False, ["mcp(overtone/*)"], [], NEON),
+        ({"read_only": True}, False, ["mcp(*)", "write_file(*)", "command(*)"], ["--mode", "plan"], NEON),
+        ({"effort": "low"}, True, ["mcp(*)"], ["--sandbox"], "gemini-4-neon-low"),
     ],
 )
 async def test_command_settings_and_stdin(
-    tmp_path: Path, spec: dict[str, Any], sandbox: bool, deny: list[str], extra: list[str]
+    tmp_path: Path, spec: dict[str, Any], sandbox: bool, deny: list[str], extra: list[str], expected_model: str
 ) -> None:
     outcome, _ = await run(make_adapter(tmp_path, sandbox=sandbox), tmp_path, **spec)
     assert outcome.status == TaskStatus.COMPLETED
@@ -296,7 +296,7 @@ async def test_command_settings_and_stdin(
     argv = seen["argv"]
     assert argv[:9] == [
         "--no-server", "--input-format", "stream-json", "--output-format", "stream-json",
-        "--model", NEON, "--disable-slash-commands", "--settings",
+        "--model", expected_model, "--disable-slash-commands", "--settings",
     ]
     assert json.loads(argv[9]) == {
         "toolPermission": "always-proceed", "useG1Credits": False, "permissions": {"deny": BASE_DENY + deny},
