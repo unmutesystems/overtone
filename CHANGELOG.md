@@ -3,6 +3,14 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.2.1] - 2026-12-30
+
+### Usage & Models UI
+
+- Streamlined the **Usage** view into **Quotas & Models** and **Storage**, removing the unused Cost Overview panel and duplicate read-only models table.
+- Merged provider authentication and subscription metadata (`Method`, `Billing mode`, `Subscription`, `Plan tier`, `Login expires`) directly into the **Provider Quotas & Auth** cards.
+- Replaced the per-provider model cards with a full-width editable **Models** table featuring ON/OFF toggles, inline routing `role` editing, per-model reset, and **Reset to defaults** / **Refresh auth** controls.
+
 ## [1.2.0] - 2026-12-30
 
 ### Antigravity (Gemini) Subagent Adapter
