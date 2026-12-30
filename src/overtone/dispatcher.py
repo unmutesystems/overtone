@@ -14,6 +14,7 @@ import logging
 import os
 import time
 import uuid
+from collections import deque
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -85,6 +86,51 @@ AUTH_CACHE_SECONDS = 60.0
 AUTH_FAILURE_CACHE_SECONDS = 10.0
 # The role goes into every list_models() answer, so it must stay short.
 MAX_MODEL_ROLE_CHARS = 500
+
+
+class _SlotLimiter:
+    """A FIFO semaphore whose limit can change while slots are held.
+
+    Raising the limit wakes queued waiters at once. Lowering it never interrupts holders: no new slot is granted
+    until enough of them have left.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.active = 0
+        self._waiters: deque[asyncio.Event] = deque()
+
+    def set_limit(self, limit: int) -> None:
+        self.limit = limit
+        self._grant()
+
+    def _grant(self) -> None:
+        while self._waiters and self.active < self.limit:
+            self.active += 1
+            self._waiters.popleft().set()
+
+    def _release(self) -> None:
+        self.active -= 1
+        self._grant()
+
+    async def __aenter__(self) -> None:
+        if not self._waiters and self.active < self.limit:
+            self.active += 1
+            return
+        ready = asyncio.Event()
+        self._waiters.append(ready)
+        try:
+            await ready.wait()
+        except asyncio.CancelledError:
+            # A slot granted just before the cancellation must be handed on.
+            if ready.is_set():
+                self._release()
+            else:
+                self._waiters.remove(ready)
+            raise
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self._release()
 
 
 def _apply_override(model: ModelConfig, override: ModelOverride | None) -> ModelConfig:
@@ -166,7 +212,8 @@ class AgentDispatcher:
         self._quota_history_seed_lock = asyncio.Lock()
         self._quota_sampler_task: asyncio.Task[None] | None = None
 
-        self._global_semaphore = asyncio.Semaphore(self.config.max_concurrency)
+        self._global_limiter = _SlotLimiter(self.config.max_concurrency)
+        self._sync_concurrency_limit()
         self._project_semaphores: dict[str, asyncio.Semaphore] = {}
         self._wakeup = asyncio.Event()
         self._stop_event = asyncio.Event()
@@ -363,6 +410,40 @@ class AgentDispatcher:
         """The entry with the last known auth status. Writes answer at once instead of running the vendor CLIs."""
         hit = self._auth_cache.get(self._auth_key(model))
         return self._model_entry(model, self._auth_info(hit[1]) if hit else None)
+
+    # ---------- global concurrency ----------
+
+    def _sync_concurrency_limit(self) -> int:
+        """Apply the persisted limit, which another process sharing the database may have changed."""
+        limit = self.config.max_concurrency
+        stored = self.store.get_runtime_setting("max_concurrency")
+        if stored is not None:
+            try:
+                limit = min(max(int(stored), 1), self.config.max_concurrency_limit)
+            except ValueError:
+                logger.warning("Ignoring invalid stored max_concurrency: %r", stored)
+        if limit != self._global_limiter.limit:
+            self._global_limiter.set_limit(limit)
+        return limit
+
+    @property
+    def max_concurrency(self) -> int:
+        return self._sync_concurrency_limit()
+
+    def set_max_concurrency(self, value: int) -> dict[str, Any]:
+        """Persist and apply the global limit. Tasks already running are never stopped."""
+        ceiling = self.config.max_concurrency_limit
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= ceiling:
+            raise ValueError(f"INVALID_REQUEST: max_concurrency must be an integer between 1 and {ceiling}.")
+        self.store.set_runtime_setting("max_concurrency", str(value))
+        self._global_limiter.set_limit(value)
+        self._publish({"kind": "orchestrator_updated"})
+        counts = self.store.get_usage_summary()["task_counts_by_status"]
+        return {
+            "max_concurrency": value,
+            "max_concurrency_limit": ceiling,
+            "running": counts.get("running", 0) + counts.get("preparing", 0),
+        }
 
     def _get_project_semaphore(self, project_key: str) -> asyncio.Semaphore:
         sem = self._project_semaphores.get(project_key)
@@ -1213,7 +1294,7 @@ class AgentDispatcher:
         return {
             "models": items,
             "available_models": [item["name"] for item in items if item["available"]],
-            "max_concurrency": self.config.max_concurrency,
+            "max_concurrency": self.max_concurrency,
             "max_concurrency_per_project": self.config.max_concurrency_per_project,
             "max_concurrency_limit": self.config.max_concurrency_limit,
             "billing_policy": {
@@ -1455,7 +1536,7 @@ class AgentDispatcher:
             "usage_summary": summary,
             "periods": periods,
             "active_tasks": self.store.count_active_tasks(),
-            "max_concurrency": self.config.max_concurrency,
+            "max_concurrency": self.max_concurrency,
             "max_concurrency_per_project": self.config.max_concurrency_per_project,
             "billing_policy": {
                 "prefer_subscription": self.config.billing.prefer_subscription,
@@ -1511,7 +1592,8 @@ class AgentDispatcher:
         return {
             "agents": {
                 "running": running,
-                "max_concurrency": self.config.max_concurrency,
+                "max_concurrency": self.max_concurrency,
+                "max_concurrency_limit": self.config.max_concurrency_limit,
                 "max_concurrency_per_project": self.config.max_concurrency_per_project,
                 "queued": queued,
                 "rate_limited": rate_limited,
@@ -1628,6 +1710,8 @@ class AgentDispatcher:
                 pass
 
     async def _schedule_tick(self) -> None:
+        # The limit may have been changed by a daemon that does not own the scheduler.
+        self._sync_concurrency_limit()
         pending_rows = self.store.list_schedulable_tasks()
         now_utc = datetime.now(timezone.utc)
 
@@ -1682,7 +1766,7 @@ class AgentDispatcher:
         started_monotonic = time.monotonic()
         try:
             async with proj_sem:
-                async with self._global_semaphore:
+                async with self._global_limiter:
                     await self._execute_task(task_id, cancel_event)
         except asyncio.CancelledError:
             raise

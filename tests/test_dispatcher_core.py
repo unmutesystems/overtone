@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from overtone.adapters.mock import MockBehavior
-from overtone.dispatcher import AgentDispatcher
+from overtone.dispatcher import AgentDispatcher, _SlotLimiter
 from overtone.models import TaskStatus
 from overtone.waiter import WAIT_TERMINAL_STATUSES
 from tests.conftest import asgi_client, make_dispatcher, make_spec, running, wait_for_statuses
@@ -16,6 +16,16 @@ from tests.conftest import asgi_client, make_dispatcher, make_spec, running, wai
 async def _submit(disp: AgentDispatcher, repo: Path, task_id: str, model: str = "claude-sonnet-5-6", **kwargs) -> None:
     kwargs.setdefault("use_worktree", False)
     await disp.submit_task(task_id=task_id, purpose=task_id, repo_path=str(repo), model=model, **kwargs)
+
+
+def _running_count(disp: AgentDispatcher) -> int:
+    return sum(t["status"] in ("preparing", "running") for t in disp.list_tasks())
+
+
+async def _wait_for_running(disp: AgentDispatcher, count: int) -> None:
+    async with asyncio.timeout(5):
+        while _running_count(disp) != count:
+            await asyncio.sleep(0.01)
 
 
 async def test_20_agents_multi_project_parallel_execution(
@@ -184,3 +194,98 @@ async def test_submit_api_ignores_only_an_empty_depends_on(tmp_path: Path, sampl
     async with asgi_client(disp) as client:
         assert (await client.post("/api/tasks", json={**body, "depends_on": None})).status_code == 201
         assert (await client.post("/api/tasks", json={**body, "depends_on": ["x"]})).status_code == 400
+
+
+async def test_raising_the_concurrency_limit_wakes_queued_tasks(tmp_path: Path, sample_git_repo: Path) -> None:
+    disp, mock = make_dispatcher(
+        tmp_path / "state", default_behavior=MockBehavior(delay_seconds=30), max_concurrency=1
+    )
+    # The poll must not be what wakes the queued workers.
+    disp.config.poll_interval_seconds = 60
+    async with running(disp):
+        ids = ["a", "b", "c"]
+        for task_id in ids:
+            await _submit(disp, sample_git_repo, task_id)
+        await _wait_for_running(disp, 1)
+        await asyncio.sleep(0.1)
+        assert _running_count(disp) == 1
+
+        disp.set_max_concurrency(3)
+        await _wait_for_running(disp, 3)
+        assert mock.peak_concurrency == 3
+
+
+async def test_lowering_the_limit_lets_running_tasks_finish(tmp_path: Path, sample_git_repo: Path) -> None:
+    disp, _ = make_dispatcher(
+        tmp_path / "state", default_behavior=MockBehavior(delay_seconds=0.3), max_concurrency=3
+    )
+    async with running(disp):
+        first, later = ["a", "b", "c"], ["d", "e"]
+        for task_id in first:
+            await _submit(disp, sample_git_repo, task_id)
+        await _wait_for_running(disp, 3)
+        assert disp.set_max_concurrency(1)["running"] == 3
+        for task_id in later:
+            await _submit(disp, sample_git_repo, task_id)
+
+        peak_of_later = 0
+        async with asyncio.timeout(10):
+            while any(disp.get_task_status(t)["status"] != TaskStatus.COMPLETED.value for t in first + later):
+                active = [disp.get_task_status(t)["status"] in ("preparing", "running") for t in later]
+                peak_of_later = max(peak_of_later, sum(active))
+                await asyncio.sleep(0.01)
+        assert peak_of_later == 1
+
+
+async def test_slot_limiter_is_fifo_and_survives_cancellation() -> None:
+    limiter = _SlotLimiter(1)
+    order: list[str] = []
+    release = asyncio.Event()
+
+    async def hold(name: str) -> None:
+        async with limiter:
+            order.append(name)
+            await release.wait()
+
+    tasks = {name: asyncio.create_task(hold(name)) for name in "abcde"}
+    await asyncio.sleep(0)
+    tasks["b"].cancel()  # cancelled while waiting
+    await asyncio.sleep(0)
+    limiter.set_limit(2)  # grants "c" a slot ...
+    tasks["c"].cancel()  # ... which it must hand on to "d" without ever running
+    await asyncio.sleep(0.01)
+    assert order == ["a", "d"]
+    assert limiter.active == 2
+
+    release.set()
+    await asyncio.gather(*tasks.values(), return_exceptions=True)
+    assert order == ["a", "d", "e"]
+    assert limiter.active == 0
+
+
+def test_concurrency_limit_persists_across_restart_and_is_clamped(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    first = make_dispatcher(state, max_concurrency=5)[0]
+    assert first.max_concurrency == 5
+    first.set_max_concurrency(12)
+    second = make_dispatcher(state, max_concurrency=5)[0]
+    assert second.max_concurrency == 12
+    assert second._global_limiter.limit == 12
+
+    for stored, expected in (("999", 20), ("0", 1), ("junk", 5)):
+        first.store.set_runtime_setting("max_concurrency", stored)
+        assert make_dispatcher(state, max_concurrency=5)[0].max_concurrency == expected
+
+
+async def test_scheduler_owner_picks_up_a_limit_set_by_another_process(
+    tmp_path: Path, sample_git_repo: Path
+) -> None:
+    owner, _ = make_dispatcher(
+        tmp_path / "state", default_behavior=MockBehavior(delay_seconds=30), max_concurrency=1
+    )
+    async with running(owner):
+        for task_id in ("a", "b"):
+            await _submit(owner, sample_git_repo, task_id)
+        await _wait_for_running(owner, 1)
+        make_dispatcher(tmp_path / "state")[0].set_max_concurrency(2)
+        await _wait_for_running(owner, 2)
