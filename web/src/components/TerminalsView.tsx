@@ -1057,7 +1057,7 @@ export function TerminalsView({
         {showPanel && !narrow && (
           <SplitHandle label={`${panelName} panel width`}
             storageKey="overtone.split.terminal-artifacts" cssVar="--artifact-width"
-            side="right" defaultWidth={420} min={280} max={900} />
+            side="right" defaultWidth={420} min={280} minMainWidth={340} />
         )}
         {attachmentsOpen && currentSession && (
           <AttachmentsPane

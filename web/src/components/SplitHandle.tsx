@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-type WidthOptions = { defaultWidth: number; min: number; max: number };
+type WidthOptions = { defaultWidth: number; min: number; max?: number };
 
 export function useSplitWidth(storageKey: string, { defaultWidth, min, max }: WidthOptions) {
-  const clamp = (value: number) => Math.max(min, Math.min(max, Math.round(value)));
+  const clamp = (value: number, ceiling = max) => {
+    const rounded = Math.round(value);
+    return Math.max(min, ceiling === undefined ? rounded : Math.min(ceiling, rounded));
+  };
   const [width, setWidth] = useState(() => {
     try {
       const saved = localStorage.getItem(storageKey);
@@ -24,12 +27,15 @@ export function useSplitWidth(storageKey: string, { defaultWidth, min, max }: Wi
     }
   }, [drag, storageKey, width]);
 
-  return { width, resize: (value: number) => setWidth(clamp(value)), drag, setDrag };
+  return { width, resize: (value: number, ceiling?: number) => setWidth(clamp(value, ceiling)), drag, setDrag };
 }
 
-export function SplitHandle({ label, storageKey, defaultWidth, min, max, cssVar = "--split-width", side = "left" }: WidthOptions & {
+export function SplitHandle({
+  label, storageKey, defaultWidth, min, max, minMainWidth, cssVar = "--split-width", side = "left",
+}: WidthOptions & {
   label: string;
   storageKey: string;
+  minMainWidth?: number;
   cssVar?: string;
   side?: "left" | "right";
 }) {
@@ -43,11 +49,24 @@ export function SplitHandle({ label, storageKey, defaultWidth, min, max, cssVar 
     return pane?.getBoundingClientRect().width || width;
   }
 
+  function dynamicMax() {
+    if (max !== undefined) return max;
+    const parent = handle.current?.parentElement;
+    if (!parent || minMainWidth === undefined) return undefined;
+    const parentWidth = parent.getBoundingClientRect().width;
+    if (!parentWidth) return undefined;
+    const list = parent.dataset.collapsed === "true"
+      ? 0
+      : (parent.querySelector<HTMLElement>(".term-side")?.getBoundingClientRect().width ?? 0);
+    return Math.max(min, Math.floor(parentWidth - list - minMainWidth));
+  }
+
   // Update the grid without re-rendering either pane during a drag.
   useLayoutEffect(() => {
     handle.current?.parentElement?.style.setProperty(cssVar, `${width}px`);
   }, [cssVar, width]);
 
+  const ceiling = dynamicMax();
   return (
     <div
       ref={handle}
@@ -58,7 +77,7 @@ export function SplitHandle({ label, storageKey, defaultWidth, min, max, cssVar 
       aria-label={label}
       aria-orientation="vertical"
       aria-valuemin={min}
-      aria-valuemax={max}
+      aria-valuemax={ceiling}
       aria-valuenow={width}
       aria-valuetext={`${width}px`}
       title="Drag to resize. Double-click to reset."
@@ -68,16 +87,16 @@ export function SplitHandle({ label, storageKey, defaultWidth, min, max, cssVar 
         setDrag({ id: event.pointerId, x: event.clientX, width: visibleWidth() });
       }}
       onPointerMove={(event) => {
-        if (drag?.id === event.pointerId) resize(drag.width + direction * (event.clientX - drag.x));
+        if (drag?.id === event.pointerId) resize(drag.width + direction * (event.clientX - drag.x), dynamicMax());
       }}
       onLostPointerCapture={(event) => {
         if (drag?.id === event.pointerId) setDrag(null);
       }}
-      onDoubleClick={() => resize(defaultWidth)}
+      onDoubleClick={() => resize(defaultWidth, dynamicMax())}
       onKeyDown={(event) => {
-        if (event.key === "ArrowLeft") resize(visibleWidth() - direction * 16);
-        else if (event.key === "ArrowRight") resize(visibleWidth() + direction * 16);
-        else if (event.key === "Home") resize(defaultWidth);
+        if (event.key === "ArrowLeft") resize(visibleWidth() - direction * 16, dynamicMax());
+        else if (event.key === "ArrowRight") resize(visibleWidth() + direction * 16, dynamicMax());
+        else if (event.key === "Home") resize(defaultWidth, dynamicMax());
         else return;
         event.preventDefault();
       }}
