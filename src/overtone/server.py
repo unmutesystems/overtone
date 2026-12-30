@@ -28,7 +28,9 @@ from overtone.dispatcher import AgentDispatcher
 from overtone.models import utc_now_iso
 from overtone.terminals import (
     CwdNotFoundError,
+    browse_directories,
     classify_peek_file,
+    create_directory,
     delete_upload,
     list_uploads,
     peek_metadata,
@@ -694,6 +696,8 @@ def _remote_client_routes(cfg: DispatcherConfig, disp: AgentDispatcher) -> list[
                     status = 403
                 elif msg.startswith(("TERMINAL_NOT_FOUND", "CONVERSATION_NOT_FOUND", "UPLOAD_NOT_FOUND", "NOT_FOUND")):
                     status = 404
+                elif msg.startswith("ALREADY_EXISTS"):
+                    status = 409
                 else:
                     status = 413 if "TOO_LARGE" in msg else 400
                 return _error_response(exc, status)
@@ -713,6 +717,17 @@ def _remote_client_routes(cfg: DispatcherConfig, disp: AgentDispatcher) -> list[
         session = terminals.create(**body)
         await session.refresh_branch()
         return JSONResponse(session.to_dict(), status_code=201)
+
+    async def api_terminal_directories(request: Request) -> Response:
+        if request.method == "POST":
+            body = await _read_json_object(request)
+            created = await asyncio.to_thread(create_directory, body.get("parent"), body.get("name"))
+            return JSONResponse(created, status_code=201)
+        show_hidden = request.query_params.get("show_hidden", "").lower() in ("1", "true", "yes")
+        listing = await asyncio.to_thread(
+            browse_directories, request.query_params.get("path"), show_hidden=show_hidden
+        )
+        return JSONResponse(listing)
 
     async def api_close_terminal(request: Request) -> Response:
         return JSONResponse(await terminals.close(request.path_params["terminal_id"]))
@@ -909,6 +924,8 @@ def _remote_client_routes(cfg: DispatcherConfig, disp: AgentDispatcher) -> list[
         Route("/api/terminals/uploads", guarded(api_terminal_upload), methods=["GET", "POST"]),
         # ':path' lets names with an encoded '/' reach the handler, which rejects them.
         Route("/api/terminals/uploads/{filename:path}", guarded(api_terminal_upload_file), methods=["GET", "DELETE"]),
+        # Before the '{terminal_id}' routes, which would take 'directories' for an ID.
+        Route("/api/terminals/directories", guarded(api_terminal_directories), methods=["GET", "POST"]),
         Route("/api/terminals/{terminal_id}", guarded(api_close_terminal), methods=["DELETE"]),
         Route("/api/terminals/{terminal_id}", guarded(api_rename_terminal), methods=["PATCH"]),
         Route("/api/terminals/{terminal_id}/resize", guarded(api_resize_terminal), methods=["POST"]),

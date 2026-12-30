@@ -508,3 +508,174 @@ def test_plan_launch_reports_makedirs_errors(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(os, "makedirs", fail)
     with pytest.raises(ValueError, match="^INVALID_CWD: cannot create .*Permission denied"):
         terminals_mod.plan_launch(config, cwd=str(tmp_path / "missing"), create_cwd=True)
+
+
+DIRECTORIES_URL = "/api/terminals/directories"
+needs_non_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
+
+
+async def test_directories_list_and_navigate(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for name in ("beta", "Alpha", ".hidden", "repo/.git", "worktree", "Alpha/inner"):
+        (home / name).mkdir(parents=True, exist_ok=True)
+    (home / "worktree" / ".git").write_text("gitdir: elsewhere")
+    (home / "file.txt").write_text("x")
+    (home / "link").symlink_to(home / "Alpha")
+    (home / "broken").symlink_to(home / "nowhere")
+    (home / "loop").symlink_to(home / "loop")
+    (home / "to-file").symlink_to(home / "file.txt")
+
+    async with asgi_client(dispatcher) as client:
+        listing = (await client.get(DIRECTORIES_URL)).json()
+        assert {k: v for k, v in listing.items() if k != "entries"} == {
+            "path": str(home),
+            "display_path": "~",
+            "parent": str(tmp_path),
+            "home": str(home),
+            "can_create": True,
+            "requested_missing": False,
+            "total_entries": 5,
+            "truncated": False,
+        }
+        entries = {e["name"]: e for e in listing["entries"]}
+        assert list(entries) == ["Alpha", "beta", "link", "repo", "worktree"]
+        assert entries["Alpha"] == {
+            "name": "Alpha",
+            "path": str(home / "Alpha"),
+            "readable": True,
+            "writable": True,
+            "is_git_repo": False,
+            "is_symlink": False,
+        }
+        assert entries["link"]["is_symlink"] is True
+        assert entries["repo"]["is_git_repo"] is True and entries["worktree"]["is_git_repo"] is True
+
+        shown = (await client.get(DIRECTORIES_URL, params={"show_hidden": "true"})).json()
+        assert [e["name"] for e in shown["entries"]][0] == ".hidden" and shown["total_entries"] == 6
+        hidden = (await client.get(DIRECTORIES_URL, params={"show_hidden": "false"})).json()
+        assert hidden["total_entries"] == 5
+
+        down = (await client.get(DIRECTORIES_URL, params={"path": "~/Alpha"})).json()
+        assert down["path"] == str(home / "Alpha") and down["display_path"] == "~/Alpha"
+        assert [e["name"] for e in down["entries"]] == ["inner"]
+        up = (await client.get(DIRECTORIES_URL, params={"path": down["parent"]})).json()
+        assert up["path"] == str(home)
+        linked = (await client.get(DIRECTORIES_URL, params={"path": str(home / "link")})).json()
+        assert linked["path"] == str(home / "Alpha")
+
+        outside = (await client.get(DIRECTORIES_URL, params={"path": str(tmp_path)})).json()
+        assert outside["display_path"] == str(tmp_path)
+        root = (await client.get(DIRECTORIES_URL, params={"path": "/"})).json()
+        assert root["parent"] is None
+
+        for bad in ("relative/path", "a\0b"):
+            reply = await client.get(DIRECTORIES_URL, params={"path": bad})
+            assert reply.status_code == 400 and reply.json()["error_code"] == "INVALID_REQUEST"
+
+
+async def test_directories_fall_back_to_an_existing_ancestor(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "work").mkdir()
+    (home / "work" / "file").write_text("x")
+    (home / "work" / "dangling").symlink_to(home / "nowhere" / "deeper")
+
+    async with asgi_client(dispatcher) as client:
+        for path in (
+            home / "work" / "gone" / "deeper",
+            home / "work" / "file",
+            home / "work" / "file" / "sub",
+            home / "work" / ("a" * 300),
+        ):
+            listing = (await client.get(DIRECTORIES_URL, params={"path": str(path)})).json()
+            assert listing["path"] == str(home / "work"), path
+            assert listing["requested_missing"] is True
+        dangling = (await client.get(DIRECTORIES_URL, params={"path": str(home / "work" / "dangling")})).json()
+        assert dangling["path"] == str(home) and dangling["requested_missing"] is True
+
+
+def test_directories_are_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("c", "a", "b"):
+        (tmp_path / "many" / name).mkdir(parents=True)
+    monkeypatch.setattr(terminals_mod, "MAX_DIRECTORY_ENTRIES", 2)
+    listing = terminals_mod.browse_directories(str(tmp_path / "many"))
+    assert [e["name"] for e in listing["entries"]] == ["a", "b"]
+    assert listing["total_entries"] == 3 and listing["truncated"] is True
+
+
+@needs_non_root
+async def test_directories_permissions(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    locked = home / "locked"
+    readonly = home / "readonly"
+    (locked / "inner").mkdir(parents=True)
+    readonly.mkdir()
+    locked.chmod(0o000)
+    readonly.chmod(0o500)
+    try:
+        async with asgi_client(dispatcher) as client:
+            listing = (await client.get(DIRECTORIES_URL)).json()
+            flags = {e["name"]: (e["readable"], e["writable"], e["is_git_repo"]) for e in listing["entries"]}
+            assert flags == {"locked": (False, False, False), "readonly": (True, False, False)}
+
+            assert (await client.get(DIRECTORIES_URL, params={"path": str(readonly)})).json()["can_create"] is False
+            for path in (locked, locked / "inner", locked / "missing"):
+                reply = await client.get(DIRECTORIES_URL, params={"path": str(path)})
+                assert reply.status_code == 403 and reply.json()["error_code"] == "ACCESS_DENIED", path
+
+            for parent in (locked, readonly, locked / "inner"):
+                reply = await client.post(DIRECTORIES_URL, json={"parent": str(parent), "name": "new"})
+                assert reply.status_code == 403 and reply.json()["error_code"] == "ACCESS_DENIED", parent
+            assert not (readonly / "new").exists()
+    finally:
+        locked.chmod(0o700)
+        readonly.chmod(0o700)
+
+
+async def test_create_directory(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "file").write_text("x")
+    (home / "dangling").symlink_to(home / "nowhere")
+
+    async with asgi_client(dispatcher) as client:
+        created = await client.post(DIRECTORIES_URL, json={"parent": "~", "name": "new project"})
+        assert created.status_code == 201
+        assert created.json() == {
+            "path": str(home / "new project"),
+            "display_path": "~/new project",
+            "name": "new project",
+        }
+        assert (home / "new project").is_dir()
+
+        for name in ("new project", "file", "dangling"):
+            reply = await client.post(DIRECTORIES_URL, json={"parent": str(home), "name": name})
+            assert reply.status_code == 409 and reply.json()["error_code"] == "ALREADY_EXISTS", name
+        assert not (home / "nowhere").exists()
+
+        bad_names = ("", ".", "..", "a/b", "../escape", str(tmp_path / "escape"), "a\\b", "a\0b", "a" * 300, None, 1)
+        bodies = [{"parent": str(home), "name": name} for name in bad_names]
+        bodies += [
+            {"parent": parent, "name": "x"}
+            for parent in (None, "", "relative", str(home / "missing"), str(home / "file"), "a\0b")
+        ]
+        for body in bodies:
+            reply = await client.post(DIRECTORIES_URL, json=body)
+            assert reply.status_code == 400 and reply.json()["error_code"] == "INVALID_REQUEST", body
+        # A lone surrogate is valid JSON but no file name.
+        reply = await client.post(
+            DIRECTORIES_URL,
+            content=json.dumps({"parent": str(home), "name": "\ud800"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert reply.status_code == 400
+        assert not (tmp_path / "escape").exists()
+        assert sorted(p.name for p in home.iterdir()) == ["dangling", "file", "new project"]
+
+
+async def test_directories_reject_cross_site_requests(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    body = {"parent": str(tmp_path), "name": "evil"}
+    async with asgi_client(dispatcher) as client:
+        evil = {"Origin": "https://evil.example"}
+        assert (await client.get(DIRECTORIES_URL, headers=evil)).status_code == 403
+        assert (await client.post(DIRECTORIES_URL, json=body, headers=evil)).status_code == 403
+        assert (await client.post(DIRECTORIES_URL, content=json.dumps(body))).status_code == 400
+    assert not (tmp_path / "evil").exists()

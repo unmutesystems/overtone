@@ -12,6 +12,7 @@ import asyncio
 import base64
 import binascii
 import codecs
+import errno
 import fcntl
 import json
 import logging
@@ -595,6 +596,138 @@ def peek_metadata(terminal_id: str, cwd: str, reference: str | None) -> dict[str
         raw_url=url, download_url=f"{url}&download=1",
     )
     return result
+
+
+# --- Directory browser: the folder picker for a new terminal's working directory -------------------------
+
+MAX_DIRECTORY_ENTRIES = 500
+
+
+def _is_utf8(text: str) -> bool:
+    """False for names with undecodable bytes or lone surrogates, which cannot be sent as JSON."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _absolute_directory_path(raw: Any, field: str) -> str:
+    """`raw` with '~' expanded and symlinks resolved."""
+    if not isinstance(raw, str) or not raw or "\0" in raw or not _is_utf8(raw):
+        raise ValueError(f"INVALID_REQUEST: '{field}' must be a non-empty string without NUL characters.")
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded):
+        raise ValueError(f"INVALID_REQUEST: '{field}' must be an absolute path or start with '~'.")
+    # Unlike Path.resolve() before Python 3.13, realpath() does not raise on a symlink loop.
+    resolved = os.path.realpath(expanded)
+    if not _is_utf8(resolved):
+        raise ValueError(f"INVALID_REQUEST: '{field}' leads to a path that is not valid UTF-8.")
+    return resolved
+
+
+def _display_directory_path(path: Path, home: Path) -> str:
+    if not path.is_relative_to(home):
+        return str(path)
+    rel = path.relative_to(home)
+    return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+
+
+def _can_read_directory(path: str | Path) -> bool:
+    return os.access(path, os.R_OK | os.X_OK)
+
+
+def _can_write_directory(path: str | Path) -> bool:
+    return os.access(path, os.W_OK | os.X_OK)
+
+
+def browse_directories(path: str | None = None, *, show_hidden: bool = False) -> dict[str, Any]:
+    """The subdirectories of `path` (default: the home directory).
+
+    If `path` is not a directory, its nearest readable ancestor is listed and requested_missing is set.
+    An existing directory that cannot be read raises ACCESS_DENIED.
+    """
+    home = Path(os.path.realpath(Path.home()))
+    target = Path(_absolute_directory_path(path, "path")) if path else home
+    info = _stat_or_none(target)
+    requested_missing = info is None or not stat.S_ISDIR(info.st_mode)
+    if requested_missing:
+        # os.path.isdir() never raises, so unreachable ancestors are simply skipped.
+        ancestor = next((p for p in target.parents if os.path.isdir(p) and _can_read_directory(p)), None)
+        if ancestor is None:
+            raise ValueError("ACCESS_DENIED: no readable directory leads to the path.")
+        target = ancestor
+    elif not _can_read_directory(target):
+        raise ValueError("ACCESS_DENIED: permission denied.")
+
+    found: list[tuple[str, bool]] = []  # (name, is_symlink)
+    try:
+        with os.scandir(target) as scan:
+            for entry in scan:
+                if not _is_utf8(entry.name) or (not show_hidden and entry.name.startswith(".")):
+                    continue
+                try:
+                    if entry.is_dir():  # False for a dangling symlink.
+                        found.append((entry.name, entry.is_symlink()))
+                except OSError:  # A symlink loop, or a target that may not be examined.
+                    continue
+    except PermissionError:
+        raise ValueError("ACCESS_DENIED: permission denied.") from None
+    except OSError as exc:
+        raise ValueError("NOT_FOUND: the directory cannot be read.") from exc
+    found.sort(key=lambda item: (item[0].casefold(), item[0]))
+
+    entries = []
+    for name, is_link in found[:MAX_DIRECTORY_ENTRIES]:
+        child = os.path.join(target, name)
+        entries.append(
+            {
+                "name": name,
+                "path": child,
+                "readable": _can_read_directory(child),
+                "writable": _can_write_directory(child),
+                "is_git_repo": os.path.exists(os.path.join(child, ".git")),
+                "is_symlink": is_link,
+            }
+        )
+    return {
+        "path": str(target),
+        "display_path": _display_directory_path(target, home),
+        "parent": None if target == target.parent else str(target.parent),
+        "home": str(home),
+        "can_create": _can_write_directory(target),
+        "requested_missing": requested_missing,
+        "entries": entries,
+        "total_entries": len(found),
+        "truncated": len(found) > len(entries),
+    }
+
+
+def create_directory(parent: str, name: str) -> dict[str, Any]:
+    """Create the single directory `name` in the existing directory `parent`."""
+    if (
+        not isinstance(name, str)
+        or name in ("", ".", "..")
+        or any(c in name for c in "/\\\0")
+        or not _is_utf8(name)
+    ):
+        raise ValueError("INVALID_REQUEST: 'name' must be a plain directory name.")
+    base = Path(_absolute_directory_path(parent, "parent"))
+    info = _stat_or_none(base)
+    if info is None or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("INVALID_REQUEST: 'parent' is not an existing directory.")
+    if not _can_write_directory(base):
+        raise ValueError("ACCESS_DENIED: permission denied.")
+    path = base / name
+    try:
+        path.mkdir()
+    except FileExistsError:
+        raise ValueError(f"ALREADY_EXISTS: '{name}' already exists.") from None
+    except OSError as exc:
+        code = "ACCESS_DENIED" if isinstance(exc, PermissionError) or exc.errno == errno.EROFS else "INVALID_REQUEST"
+        raise ValueError(f"{code}: cannot create '{name}': {exc.strerror or exc}.") from exc
+    home = Path(os.path.realpath(Path.home()))
+    return {"path": str(path), "display_path": _display_directory_path(path, home), "name": name}
 
 
 def _winsize(value: Any, name: str) -> int:
