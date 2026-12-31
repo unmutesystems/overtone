@@ -4,6 +4,7 @@ import { api, formatTime } from "../api";
 import { FilePeekPane } from "./FilePeekPane";
 import type { TerminalFile, TerminalTranscriptResponse, TranscriptMessage } from "../types";
 import { Markdown } from "./Markdown";
+import { computeStickyPrompt } from "./transcriptSticky";
 import { Select } from "./Select";
 import { Empty, errorText, Icon } from "./shared";
 
@@ -14,20 +15,17 @@ function nearBottom(el: HTMLElement) {
 
 const MessageBody = memo(Markdown);
 
-function Message({
-  message,
-  resolveImageUrl,
-  open,
-  openArtifact,
-}: {
+type MessageProps = {
   message: TranscriptMessage;
   resolveImageUrl: (path: string) => string;
   open: (path: string) => void;
   openArtifact?: (artifactId: string) => void;
-}) {
+};
+
+function Message({ message, resolveImageUrl, open, openArtifact }: MessageProps) {
   const { role, model, timestamp, thinking, tools, content } = message;
   return (
-    <article className={`transcript-message ${role}`}>
+    <article data-message-id={message.id} className={`transcript-message ${role}`}>
       <header>
         <strong>{role === "user" ? "You" : "Assistant"}</strong>
         {model && <span>{model}</span>}
@@ -44,6 +42,101 @@ function Message({
         <footer>{[...new Set(tools)].map(tool => <span key={tool}>{tool}</span>)}</footer>
       )}
     </article>
+  );
+}
+
+// 38px for the border, padding and header, plus three lines of Markdown.
+const COMPACT_CONTENT_HEIGHT = 70;
+const COMPACT_HEIGHT = COMPACT_CONTENT_HEIGHT + 38;
+
+function useStickyPrompt(body: React.RefObject<HTMLDivElement | null>, data?: TerminalTranscriptResponse) {
+  const bar = useRef<HTMLDivElement>(null);
+  const [sticky, setSticky] = useState<{
+    id: string; element: HTMLElement; offsetY: number; gutter: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const viewport = body.current;
+    const log = viewport?.querySelector(".transcript-log");
+    if (!data || !viewport || !log) {
+      setSticky(null);
+      return;
+    }
+    const users = [...log.querySelectorAll<HTMLElement>(":scope > article.user")];
+    let frame = 0;
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(update);
+    }
+    const update = () => {
+      frame = 0;
+      const origin = viewport.getBoundingClientRect().top;
+      const bounds = users.map(element => {
+        const { top, bottom, height } = element.getBoundingClientRect();
+        return { id: element.dataset.messageId!, top: top - origin, bottom: bottom - origin, height };
+      });
+      const result = computeStickyPrompt(bounds, COMPACT_HEIGHT, bar.current?.getBoundingClientRect().height ?? COMPACT_HEIGHT);
+      if (!result) {
+        setSticky(null);
+        return;
+      }
+      const element = users.find(el => el.dataset.messageId === result.id)!;
+      const gutter = viewport.offsetWidth - viewport.clientWidth;
+      setSticky(prev => prev?.element === element && prev.offsetY === result.offsetY && prev.gutter === gutter
+        ? prev : { ...result, element, gutter });
+    };
+    update();
+    const observer = new ResizeObserver(schedule);
+    observer.observe(viewport);
+    observer.observe(log);
+    if (bar.current) observer.observe(bar.current);
+    viewport.addEventListener("scroll", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      viewport.removeEventListener("scroll", schedule);
+    };
+  }, [body, data, sticky?.id]);
+
+  return { bar, sticky, message: data?.messages.find(m => m.id === sticky?.id) };
+}
+
+function StickyPrompt({ message, resolveImageUrl, open, openArtifact, jump }: MessageProps & { jump: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  const content = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const el = content.current!;
+    if (!expanded) el.scrollTop = 0;
+    const measure = () => {
+      const clipped = el.scrollHeight > (expanded ? COMPACT_CONTENT_HEIGHT : el.clientHeight);
+      setOverflow(clipped);
+      if (!clipped) setExpanded(false);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [expanded, message.content]);
+
+  return (
+    <>
+      <header>
+        <button type="button" onClick={jump} title="Jump to original message" aria-label="Jump to original message">
+          <strong>You ↑</strong>
+        </button>
+        {overflow && (
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? "Show less" : "Show more"}
+          </button>
+        )}
+      </header>
+      <div ref={content} className="transcript-prompt-content" style={{ maxHeight: expanded ? undefined : COMPACT_CONTENT_HEIGHT }}
+        data-expanded={expanded} data-clipped={overflow && !expanded}>
+        <MessageBody onOpenFile={open} resolveImageUrl={resolveImageUrl} onOpenArtifact={openArtifact} source={message.content} />
+      </div>
+    </>
   );
 }
 
@@ -173,6 +266,9 @@ export function TranscriptPane({ terminalId, lastOutputAt, active, onOpenArtifac
     return () => observer.disconnect();
   }, [active, following, switching, data?.conversation_id, !!data?.messages.length]);
 
+  const { bar, sticky, message } = useStickyPrompt(body, reading && !switching ? data : undefined);
+  const jumpPosition = useRef<number | null>(null);
+
   function select(id: string) {
     setConversationId(id);
     setLimit(PAGE_SIZE);
@@ -194,22 +290,40 @@ export function TranscriptPane({ terminalId, lastOutputAt, active, onOpenArtifac
         <button type="button" className="btn btn-ghost icon-btn" title="Close Reader" aria-label="Close Reader"
           onClick={onClose}><Icon name="close" /></button>
       </header>
-      <div className="artifact-body" ref={body} inert={!!peek} onScroll={({ currentTarget: el }) => {
-        setFollowing(nearBottom(el));
-      }}>
-        {!data || switching ? (
-          !error && <Empty>Loading conversation…</Empty>
-        ) : data.messages.length === 0 ? (
-          <Empty>No messages yet.</Empty>
-        ) : (
-          <div className="transcript-log" key={data.conversation_id}>
-            {data.truncated && (
-              <button type="button" className="btn btn-sm" onClick={() => {
+      <div className="transcript-viewport">
+        <div className="artifact-body" ref={body} inert={!!peek} onScroll={({ currentTarget: el }) => {
+          const jumped = jumpPosition.current === el.scrollTop;
+          jumpPosition.current = null;
+          if (!jumped) setFollowing(nearBottom(el));
+        }}>
+          {!data || switching ? (
+            !error && <Empty>Loading conversation…</Empty>
+          ) : data.messages.length === 0 ? (
+            <Empty>No messages yet.</Empty>
+          ) : (
+            <div className="transcript-log" key={data.conversation_id}>
+              {data.truncated && (
+                <button type="button" className="btn btn-sm" onClick={() => {
+                  setFollowing(false);
+                  setLimit(n => n + PAGE_SIZE);
+                }}>Load earlier messages</button>
+              )}
+              {data.messages.map(message => <Message resolveImageUrl={resolveImageUrl} open={open} openArtifact={onOpenArtifact} key={message.id} message={message} />)}
+            </div>
+          )}
+        </div>
+        {sticky && message && (
+          <div ref={bar} className="transcript-message user transcript-prompt"
+            style={{ right: 16 + sticky.gutter, transform: `translateY(${sticky.offsetY}px)` }}>
+            <StickyPrompt key={message.id} message={message} resolveImageUrl={resolveImageUrl} open={open}
+              openArtifact={onOpenArtifact} jump={() => {
+                const viewport = body.current!;
                 setFollowing(false);
-                setLimit(n => n + PAGE_SIZE);
-              }}>Load earlier messages</button>
-            )}
-            {data.messages.map(message => <Message resolveImageUrl={resolveImageUrl} open={open} openArtifact={onOpenArtifact} key={message.id} message={message} />)}
+                const delta = sticky.element.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+                // Round toward the start so a fractional pixel cannot re-pin the prompt.
+                viewport.scrollTop = Math.floor(viewport.scrollTop + delta);
+                jumpPosition.current = viewport.scrollTop;
+              }} />
           </div>
         )}
       </div>

@@ -964,6 +964,21 @@ details > .response-form { margin-top: 8px; }
 
 /* Terminal conversation reader */
 .transcript .artifact-body { overflow-anchor: none; }
+.transcript-viewport {
+  position: relative; overflow: hidden; flex: 1; min-height: 0; display: flex; flex-direction: column;
+}
+.transcript-message.user.transcript-prompt {
+  position: absolute; top: 0; left: 16px; display: flex; flex-direction: column;
+  max-height: max(108px, 50%); padding-block: 6px; box-shadow: 0 3px 8px light-dark(#20314920, #0004);
+}
+.transcript-message.transcript-prompt header { flex: none; flex-wrap: nowrap; white-space: nowrap; line-height: 18px; justify-content: space-between; }
+.transcript-prompt header button:hover { text-decoration: underline; }
+.transcript-prompt-content { min-height: 0; overflow: hidden; }
+.transcript-prompt-content[data-expanded="true"] { overflow: auto; overscroll-behavior: contain; }
+.transcript-prompt-content[data-clipped="true"]::after {
+  content: ""; position: absolute; inset: auto 12px 6px; height: 24px;
+  background: linear-gradient(transparent, var(--selected-bg)); pointer-events: none;
+}
 .transcript-log { display: flex; flex-direction: column; gap: 20px; padding: 16px; }
 .transcript-log > button { align-self: center; }
 .transcript-message { overflow-wrap: anywhere; }
