@@ -6,7 +6,8 @@ import { FileBrowserPane } from "./FileBrowserPane";
 import { TranscriptPane } from "./TranscriptPane";
 import { ArtifactDetail } from "./ArtifactsView";
 import { Select } from "./Select";
-import { UNCATEGORIZED, useOrder } from "./useOrder";
+import { useTerminalOrder } from "./terminalOrder";
+import { UNCATEGORIZED } from "./useOrder";
 import { SplitHandle } from "./SplitHandle";
 import { BrandLogo } from "./BrandLogo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -47,7 +48,7 @@ function rowLabels(rows: { session: TerminalSession }[], projectLabel: string): 
     if (!titles[i] && s.branch) branchCounts.set(s.branch, (branchCounts.get(s.branch) ?? 0) + 1);
   });
 
-  const byPreset = new Map<TerminalPreset, RowLabel[]>();
+  const byPreset = new Map<TerminalPreset, { session: TerminalSession; label: RowLabel }[]>();
   const labels = rows.map(({ session: s }, i) => {
     const title = titles[i];
     if (rows.length === 1) return { title: s.title, subtitle: title !== s.title ? title : undefined };
@@ -57,12 +58,16 @@ function rowLabels(rows: { session: TerminalSession }[], projectLabel: string): 
     }
     const label = { title: PRESET_LABELS[s.preset], hidePreset: true };
     const peers = byPreset.get(s.preset) ?? [];
-    peers.push(label);
+    peers.push({ session: s, label });
     byPreset.set(s.preset, peers);
     return label;
   });
   for (const peers of byPreset.values()) {
-    if (peers.length > 1) peers.forEach((label, i) => { label.title += ` #${i + 1}`; });
+    if (peers.length < 2) continue;
+    // Keep fallback numbers attached to the same sessions as status changes reorder rows.
+    peers.sort(({ session: a }, { session: b }) =>
+      Date.parse(b.created_at) - Date.parse(a.created_at) || a.terminal_id.localeCompare(b.terminal_id));
+    peers.forEach(({ label }, i) => { label.title += ` #${i + 1}`; });
   }
   return labels;
 }
@@ -284,6 +289,7 @@ export function TerminalsView({
   availablePresets,
   updateSessions,
   statuses,
+  arrivals,
   error,
   reload,
   artifacts,
@@ -297,6 +303,7 @@ export function TerminalsView({
   availablePresets?: TerminalsResponse["available_presets"];
   updateSessions: (update: (list: TerminalSession[] | null) => TerminalSession[] | null) => void;
   statuses: ReadonlyMap<string, TerminalStatus>;
+  arrivals: ReadonlyMap<string, { readySince: number }>;
   error: string;
   reload: () => void;
   artifacts: ArtifactState;
@@ -753,15 +760,12 @@ export function TerminalsView({
   const rows = newestFirst.map((session) => ({
     session,
     ...statuses.get(session.terminal_id)!,
+    readySince: arrivals.get(session.terminal_id)?.readySince ?? 0,
   }));
-  const { groups, bind } = useOrder(
-    "terminals", sessions === null ? null : rows,
-    ({ session }) => session.project_name?.trim() || session.cwd.split(/[\\/]/).filter(Boolean).pop() || UNCATEGORIZED,
-    ({ session }) => session.terminal_id,
-  );
+  const { groups, bind, pin, toggle } = useTerminalOrder(sessions === null ? null : rows);
   const currentRow = rows.find((r) => r.session.terminal_id === current);
 
-  function renderRow(row: (typeof rows)[number], scope: string | null, id: string, label: RowLabel) {
+  function renderRow(row: (typeof rows)[number], scope: string | null, id: string, label: RowLabel, pinButton?: ReactNode) {
     const { session: s, dot, subagents } = row;
     const { source, zone } = bind(scope, id);
     return (
@@ -790,6 +794,7 @@ export function TerminalsView({
               {subagents > 0 && <span className="term-subagents">{subagents} {subagents === 1 ? "subagent" : "subagents"}</span>}
             </span>
           </button>
+          {pinButton}
         </div>
       </li>
     );
@@ -820,20 +825,32 @@ export function TerminalsView({
             + Add new
           </button>
           <ul className="term-list">
-            {groups.map(({ name, projectLabel, rows, collapsed, toggle }) => {
+            {groups[0]?.pinned && <li className="term-pinned-label">Pinned</li>}
+            {groups.map(({ name, pinned, rows, collapsed }) => {
+              const projectLabel = name === UNCATEGORIZED ? "Uncategorized" : name;
+              const action = `${pinned ? "Unpin" : "Pin"} project ${projectLabel}`;
+              const pinButton = (
+                <button type="button" className="term-pin" draggable={false} aria-pressed={pinned} aria-label={action}
+                  title={action} onClick={() => pin(name, rows)}>
+                  <Icon name="pin" />
+                </button>
+              );
               const labels = rowLabels(rows, projectLabel);
-              if (rows.length === 1) return renderRow(rows[0], null, name, labels[0]);
+              if (rows.length === 1) return renderRow(rows[0], null, name, labels[0], pinButton);
               const group = bind(null, name);
               const status = (Object.keys(DOTS) as Dot[]).find(dot => rows.some(row => row.dot === dot))!;
               return (
                 <li key={name} {...group.zone}>
-                  <button type="button" className="project-heading" {...group.source}
-                    aria-expanded={!collapsed} onClick={toggle}>
-                    <span className="project-grip" aria-hidden="true" />
-                    <span className="project-name" title={projectLabel}>{projectLabel}</span>
-                    {collapsed && <StatusDot dot={status} />}
-                    <span className="project-count">{rows.length}</span>
-                  </button>
+                  <div className="term-project-heading">
+                    <button type="button" className="project-heading" {...group.source}
+                      aria-expanded={!collapsed} onClick={() => toggle(name)}>
+                      {pinned && <span className="project-grip" aria-hidden="true" />}
+                      <span className="project-name" title={projectLabel}>{projectLabel}</span>
+                      {collapsed && <StatusDot dot={status} />}
+                      <span className="project-count">{rows.length}</span>
+                    </button>
+                    {pinButton}
+                  </div>
                   {!collapsed && (
                     <ul className="project-rows">
                       {rows.map((row, i) => renderRow(row, name, row.session.terminal_id, labels[i]))}

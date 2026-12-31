@@ -243,6 +243,7 @@ const ICON_PATHS = {
   dark: "M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z",
   refresh: "M20 4v6h-6M20 10a8 8 0 1 0-1 6",
   list: "M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11",
+  pin: "M8 3h8M9 3v7l-4 4v1h14v-1l-4-4V3M12 15v6",
   more: "M5 12h.5M12 12h.5M19 12h.5",
   archive: "M3 5h18v4H3zM5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4",
   close: "M6 6l12 12M18 6 6 18",

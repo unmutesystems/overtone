@@ -402,7 +402,7 @@ function useWaitingQueue(
       window.removeEventListener("keyup", onKeyUp, true);
     };
   }, [nextId, selectTerminal]);
-  return waitingQueue;
+  return { waitingQueue, arrivals };
 }
 
 function NavBadge({ count, description, tone }: { count: number; description: string; tone: "ready" | "error" | "new" }) {
@@ -519,7 +519,7 @@ function Dashboard() {
   const artifacts = useArtifacts(route, busy, notifications, go);
   const terminals = useTerminals(agents, terminalsActive, route.terminal, notifications.enabled);
   const { readyCount, errorCount } = terminals;
-  const waitingQueue = useWaitingQueue(terminals, notifications.notifyEvent, selectTerminal);
+  const { waitingQueue, arrivals } = useWaitingQueue(terminals, notifications.notifyEvent, selectTerminal);
   const next = waitingQueue[0];
   useStatusToast(!busy && terminals.error && `Could not load terminals: ${terminals.error}`);
 
@@ -715,6 +715,7 @@ function Dashboard() {
                 availablePresets={terminals.availablePresets}
                 updateSessions={terminals.updateSessions}
                 statuses={terminals.statuses}
+                arrivals={arrivals}
                 error={terminals.error}
                 reload={terminals.reload}
                 artifacts={artifacts}
