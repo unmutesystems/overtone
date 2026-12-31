@@ -99,6 +99,34 @@ def test_instructions_describe_each_profile(dispatcher: AgentDispatcher, monkeyp
     assert "not available" in instructions("full")
 
 
+def test_full_skill_is_self_contained() -> None:
+    skill = (ASSETS_DIR / "skills" / "overtone-full" / "SKILL.md").read_text(encoding="utf-8")
+    assert skill.startswith("---\nname: overtone\n")
+    for text in (
+        "orchestrated by Overtone", "use_worktree=false", "use_worktree=true", "list_models()", "available_models",
+        "submit_task", "overtone wait", "get_result", "send_instruction", "allow_paid_api", "git push", "rate_limited",
+        "window.overtone.submit", "window.overtone.uploadFile", "window.overtone.getResponses",
+        "Artifact response received", *ARTIFACT_TOOLS,
+    ):  # fmt: skip
+        assert text in skill, text
+    for text in ("overtone.md", "CLAUDE.md", "AGENTS.md"):
+        assert text not in skill
+    catalog = load_config(ASSETS_DIR / "missing.yaml").models
+    assert [name for name in catalog if name in skill] == []
+
+
+def test_serve_full_profile_inside_a_subagent_exposes_no_tools(
+    dispatcher: AgentDispatcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`serve --profile full`, as registered for a full-profile client, stays empty inside a subagent."""
+    monkeypatch.setenv("OVERTONE_SUBAGENT", "1")
+    monkeypatch.setattr(mcp_server, "load_config", lambda: dispatcher.config)
+    served: list[Any] = []
+    monkeypatch.setattr(mcp_server.MCPServer, "run", lambda self, **_kwargs: served.append(self))
+    assert cli.main(["serve", "--profile", "full"]) == 0
+    assert asyncio.run(served[0].list_tools()) == []
+
+
 def test_routing_guidance_names_no_models(dispatcher: AgentDispatcher) -> None:
     """config.yaml plus the GUI overrides are the only place that says which model does what."""
     full = create_mcp_server(dispatcher.config, dispatcher=dispatcher)[0].instructions or ""

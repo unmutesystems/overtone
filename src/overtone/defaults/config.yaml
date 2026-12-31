@@ -155,6 +155,17 @@ claude_code:
   auth_check_timeout_seconds: 15
   graceful_shutdown_seconds: 10
 
+# MCP profile registered for each client by 'overtone install' / 'enable' / 'upgrade':
+#   artifacts : only the Artifact tools (publish_artifact / get_artifact / list_artifacts)
+#   full      : every tool, so the client can also delegate tasks to subagents
+# A value set here wins over an earlier --claude-profile / --codex-profile choice. In the config file that
+# 'overtone install' creates, these lines are commented out; uncomment one, then run 'overtone enable'.
+integrations:
+  claude_code:
+    mcp_profile: artifacts
+  codex_cli:
+    mcp_profile: artifacts
+
 # Model catalog & role routing (customizable without code changes)
 # The orchestrator picks models by `role` alone (via list_models), so write each one to stand on its own.
 # The Usage tab of the GUI can override `role` and `enabled` without editing this file.

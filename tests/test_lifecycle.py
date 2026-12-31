@@ -10,6 +10,7 @@ import pytest
 
 from overtone import cli
 from overtone.adapters.mock import MockBehavior
+from overtone.config import load_config
 from overtone.lifecycle import (
     OvertonePaths,
     disable_overtone,
@@ -325,3 +326,209 @@ def test_cli_passes_agent_paths_and_prints_status(tmp_path: Path, capsys: pytest
     assert cli.main(["status", "--no-auth-check", *argv]) == 0
     out = capsys.readouterr().out
     assert "Claude Code integration:" in out and "Codex CLI integration:" in out
+
+
+AGENTS = ("claude_code", "codex_cli")
+
+
+def _cli_path_args(paths: OvertonePaths) -> list[str]:
+    return [
+        "--install-dir", str(paths.install_dir),
+        "--config-dir", str(paths.config_dir),
+        "--bin-dir", str(paths.bin_dir),
+        "--gemini-config-dir", str(paths.gemini_config_dir),
+        "--claude-config-file", str(paths.claude_config_file),
+        "--claude-dir", str(paths.claude_dir),
+        "--codex-dir", str(paths.codex_dir),
+    ]  # fmt: skip
+
+
+def _set_integrations(paths: OvertonePaths, claude: str | None, codex: str | None) -> None:
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    body = "".join(
+        f"  {agent}:\n    mcp_profile: {profile}\n"
+        for agent, profile in zip(AGENTS, (claude, codex))
+        if profile is not None
+    )
+    paths.config_file.write_text(f"integrations:\n{body}" if body else "max_concurrency: 10\n", encoding="utf-8")
+
+
+def _assert_profiles(paths: OvertonePaths, claude: str, codex: str) -> None:
+    """MCP args, env_vars, skill content, status and manifest all agree; instruction files are untouched."""
+    assert _claude(paths)["mcpServers"]["overtone"]["args"] == ["serve", "--profile", claude]
+    entry = _codex(paths)["mcp_servers"]["overtone"]
+    assert entry["args"] == ["serve", "--profile", codex]
+    assert entry["env_vars"] == ["OVERTONE_TERMINAL_ID", "OVERTONE_SUBAGENT"]
+    status = get_status(paths)
+    records = load_manifest(paths)["agents"]
+    for agent, profile, skill_dir in zip(AGENTS, (claude, codex), (paths.claude_skill_dir, paths.codex_skill_dir)):
+        text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: overtone" in text and "publish_artifact" in text
+        assert ("submit_task" in text) is (profile == "full")
+        assert status[agent]["mcp_profile"] == records[agent]["mcp_profile"] == profile
+    assert (paths.claude_dir / "CLAUDE.md").read_text(encoding="utf-8") == "mine\n"
+    assert (paths.codex_dir / "AGENTS.md").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_integrations_config(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    for body, expected in (
+        ("", ("artifacts", "artifacts")),
+        ("integrations:\n", ("artifacts", "artifacts")),
+        ("integrations:\n  claude_code:\n  codex_cli: {mcp_profile: full}\n", ("artifacts", "full")),
+        ("integrations:\n  claude_code: {mcp_profile: full}\n  codex_cli: {mcp_profile: full}\n", ("full", "full")),
+        ("integrations:\n  claude_code: {mcp_profile: artifacts}\n", ("artifacts", "artifacts")),
+    ):
+        config.write_text(body, encoding="utf-8")
+        cfg = load_config(config).integrations
+        assert (cfg.claude_code.mcp_profile, cfg.codex_cli.mcp_profile) == expected, body
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "integrations:\n  claude_code: {mcp_profile: everything}\n",
+        "integrations:\n  codex_cli: {mcp_profile: ''}\n",
+        "integrations:\n  codex_cli: full\n",
+        "integrations: [full]\n",
+    ],
+)
+def test_invalid_integrations_are_rejected_before_registering(tmp_path: Path, body: str) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    paths.config_dir.mkdir(parents=True)
+    paths.config_file.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="integrations"):
+        load_config(paths.config_file)
+    with pytest.raises(ValueError, match="integrations"):
+        install_overtone(paths, link_cli=False)
+    assert _claude(paths) == CLAUDE_USER_CONFIG
+    assert paths.codex_config_file.read_text(encoding="utf-8") == CODEX_USER_CONFIG
+    assert load_manifest(paths) is None
+
+
+def test_invalid_profile_argument_changes_nothing(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    with pytest.raises(ValueError, match="Claude Code"):
+        install_overtone(paths, link_cli=False, claude_profile="nope")
+    assert not paths.install_dir.exists() and not paths.config_file.exists()
+
+
+def test_new_user_config_does_not_pin_a_profile(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+
+    res = install_overtone(paths, link_cli=False, claude_profile="full")
+    assert "# mcp_profile: artifacts" in paths.config_file.read_text(encoding="utf-8")
+    assert (res["claude_code"]["mcp_profile"], res["codex_cli"]["mcp_profile"]) == ("full", "artifacts")
+    # An upgrade reinstalls without flags.
+    install_overtone(paths, link_cli=False)
+    _assert_profiles(paths, "full", "artifacts")
+
+
+@pytest.mark.parametrize(("claude", "codex"), [("artifacts", "artifacts"), ("full", "full"), ("full", "artifacts")])
+def test_profile_lifecycle(tmp_path: Path, claude: str, codex: str) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    _set_integrations(paths, claude, codex)
+
+    res = install_overtone(paths, mcp_command="/opt/overtone", link_cli=False)
+    assert res["warnings"] == []
+    assert (res["claude_code"]["mcp_profile"], res["codex_cli"]["mcp_profile"]) == (claude, codex)
+    _assert_profiles(paths, claude, codex)
+    assert get_status(paths)["antigravity"]["mcp_profile"] == "full"
+    codex_text = paths.codex_config_file.read_text(encoding="utf-8")
+
+    disable_overtone(paths)
+    assert get_status(paths)["claude_code"]["mcp_profile"] is None
+    assert enable_overtone(paths)["warnings"] == []
+    _assert_profiles(paths, claude, codex)
+    assert paths.codex_config_file.read_text(encoding="utf-8") == codex_text
+
+
+@pytest.mark.parametrize("disable_first", [False, True])
+def test_enable_switches_profiles_from_config(tmp_path: Path, disable_first: bool) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    install_overtone(paths, mcp_command="/opt/overtone", link_cli=False)
+    claude = _claude(paths)
+    claude["mcpServers"]["overtone"]["env"]["EXTRA"] = "1"
+    paths.claude_config_file.write_text(json.dumps(claude), encoding="utf-8")
+    codex_text = paths.codex_config_file.read_text(encoding="utf-8")
+    paths.codex_config_file.write_text(
+        codex_text.replace('env_vars = ["OVERTONE_TERMINAL_ID", ', 'startup_timeout_sec = 30\nenv_vars = ["MINE", '),
+        encoding="utf-8",
+    )
+
+    for profile in ("full", "artifacts"):
+        if disable_first:
+            disable_overtone(paths)
+        _set_integrations(paths, profile, profile)
+        assert enable_overtone(paths)["warnings"] == []
+        entry = _claude(paths)["mcpServers"]["overtone"]
+        assert entry["args"] == ["serve", "--profile", profile] and entry["env"]["EXTRA"] == "1"
+        codex = _codex(paths)["mcp_servers"]["overtone"]
+        assert codex["args"] == ["serve", "--profile", profile] and codex["startup_timeout_sec"] == 30
+        assert set(codex["env_vars"]) == {"MINE", "OVERTONE_TERMINAL_ID", "OVERTONE_SUBAGENT"}
+        for skill_dir in (paths.claude_skill_dir, paths.codex_skill_dir):
+            assert ("submit_task" in (skill_dir / "SKILL.md").read_text(encoding="utf-8")) is (profile == "full")
+    assert (paths.claude_dir / "CLAUDE.md").read_text(encoding="utf-8") == "mine\n"
+    assert (paths.codex_dir / "AGENTS.md").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_profile_priority(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    _set_integrations(paths, "artifacts", None)
+
+    # Argument over config.yaml; a config.yaml without the client keeps what was recorded.
+    install_overtone(paths, link_cli=False, claude_profile="full", codex_profile="full")
+    _assert_profiles(paths, "full", "full")
+    install_overtone(paths, link_cli=False)
+    _assert_profiles(paths, "artifacts", "full")
+    enable_overtone(paths, codex_profile="artifacts")
+    _assert_profiles(paths, "artifacts", "artifacts")
+
+
+def test_profile_argument_for_unintegrated_agent_warns(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    assert "Codex CLI" in install_overtone(paths, link_cli=False, codex_profile="full")["warnings"][0]
+    assert "Claude Code" in enable_overtone(paths, claude_profile="full")["warnings"][0]
+
+
+def test_cli_profile_flags_and_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    argv = _cli_path_args(paths)
+
+    assert cli.main(["install", "--no-cli-link", "--claude-profile", "full", *argv]) == 0
+    out = capsys.readouterr().out
+    assert "(server: overtone, profile: full)" in out and "(server: overtone, profile: artifacts)" in out
+    _assert_profiles(paths, "full", "artifacts")
+
+    assert cli.main(["enable", "--claude-profile", "artifacts", "--codex-profile", "full", *argv]) == 0
+    _assert_profiles(paths, "artifacts", "full")
+
+    capsys.readouterr()
+    assert cli.main(["status", "--no-auth-check", *argv]) == 0
+    out = capsys.readouterr().out
+    assert f"overtone (enabled, profile: artifacts) -> {paths.claude_config_file}" in out
+    assert f"overtone (enabled, profile: full) -> {paths.codex_config_file}" in out
+
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--codex-profile", "nope", *argv])
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [(["serve"], "full"), (["serve", "--profile=artifacts"], "artifacts"), (["serve", "--profile", "x"], None), ([], None)],
+)
+def test_status_reads_the_profile_from_the_registered_args(tmp_path: Path, args: list, expected: str | None) -> None:
+    paths = _paths(tmp_path)
+    _seed_agents(paths)
+    install_overtone(paths, link_cli=False)
+    claude = _claude(paths)
+    claude["mcpServers"]["overtone"]["args"] = args
+    paths.claude_config_file.write_text(json.dumps(claude), encoding="utf-8")
+    assert get_status(paths)["claude_code"]["mcp_profile"] == expected

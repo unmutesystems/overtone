@@ -22,14 +22,17 @@ from overtone.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_INSTALL_DIR,
     PACKAGE_DIR,
+    VALID_MCP_PROFILES,
+    explicit_mcp_profiles,
 )
 
 ASSETS_DIR = PACKAGE_DIR / "assets"
 RULE_TEMPLATE_PATH = ASSETS_DIR / "rules" / "overtone.md"
 SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone"
-# Claude Code and Codex CLI get the artifacts-only skill (installed as skills/overtone).
+# Claude Code and Codex CLI get one of these (installed as skills/overtone), matching their MCP profile.
 ARTIFACTS_SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone-artifacts"
-ARTIFACTS_MCP_ARGS = ["serve", "--profile", "artifacts"]
+FULL_SKILL_TEMPLATE_DIR = ASSETS_DIR / "skills" / "overtone-full"
+DEFAULT_MCP_PROFILE = "artifacts"
 # Codex does not forward the parent environment to MCP servers; artifacts need OVERTONE_TERMINAL_ID
 # to link to a terminal, and OVERTONE_SUBAGENT keeps the server-side recursion guard active.
 CODEX_FORWARDED_ENV_VARS = ["OVERTONE_TERMINAL_ID", "OVERTONE_SUBAGENT"]
@@ -258,11 +261,64 @@ def _set_claude_entry(path: Path, entry: dict[str, Any] | None) -> bool:
     return True
 
 
-def _build_claude_entry(paths: OvertonePaths, command: str) -> dict[str, Any]:
+def _mcp_args(profile: str) -> list[str]:
+    return ["serve", "--profile", profile]
+
+
+def _skill_template_for(profile: str) -> Path:
+    return FULL_SKILL_TEMPLATE_DIR if profile == "full" else ARTIFACTS_SKILL_TEMPLATE_DIR
+
+
+def _profile_from_entry(entry: dict[str, Any] | None) -> str | None:
+    """The profile a registered MCP entry actually runs with; `serve` without --profile means full."""
+    args = entry.get("args") if entry else None
+    if not isinstance(args, list) or "serve" not in args:
+        return None
+    profile: Any = "full"
+    for index, arg in enumerate(args):
+        if arg == "--profile":
+            profile = args[index + 1] if index + 1 < len(args) else None
+        elif isinstance(arg, str) and arg.startswith("--profile="):
+            profile = arg.removeprefix("--profile=")
+    return profile if profile in VALID_MCP_PROFILES else None
+
+
+def _validate_profile_args(requested: dict[str, str | None]) -> None:
+    for agent, profile in requested.items():
+        if profile is not None and profile not in VALID_MCP_PROFILES:
+            raise ValueError(f"MCP profile for {AGENT_LABELS[agent]} must be 'full' or 'artifacts', got {profile!r}")
+
+
+def _resolve_profiles(
+    paths: OvertonePaths, manifest: dict[str, Any], requested: dict[str, str | None]
+) -> dict[str, str]:
+    """Per agent: explicit argument, then config.yaml, then the profile last installed, then the default."""
+    configured = explicit_mcp_profiles(paths.config_file)
+    records = manifest.get("agents", {})
+    profiles: dict[str, str] = {}
+    for agent in AGENT_LABELS:
+        recorded = records.get(agent, {}).get("mcp_profile")
+        profiles[agent] = (
+            requested.get(agent)
+            or configured.get(agent)
+            or (recorded if recorded in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE)
+        )
+    return profiles
+
+
+def _ignored_profile_warnings(requested: dict[str, str | None], applied: list[str]) -> list[str]:
+    return [
+        f"{AGENT_LABELS[agent]} profile '{profile}' was not applied: {AGENT_LABELS[agent]} was not integrated."
+        for agent, profile in requested.items()
+        if profile is not None and agent not in applied
+    ]
+
+
+def _build_claude_entry(paths: OvertonePaths, command: str, profile: str) -> dict[str, Any]:
     return {
         "type": "stdio",
         "command": command,
-        "args": list(ARTIFACTS_MCP_ARGS),
+        "args": _mcp_args(profile),
         "env": {"OVERTONE_CONFIG": str(paths.config_file)},
     }
 
@@ -421,13 +477,16 @@ def _write_codex_config(path: Path, old: dict[str, Any], text: str) -> None:
     _atomic_write_text(path, text)
 
 
-def _register_codex_entry(paths: OvertonePaths, path: Path, command: str) -> None:
+def _codex_env_vars(entry: dict[str, Any]) -> list[Any]:
+    forwarded = list(entry.get("env_vars", []))
+    return forwarded + [name for name in CODEX_FORWARDED_ENV_VARS if name not in forwarded]
+
+
+def _register_codex_entry(paths: OvertonePaths, path: Path, command: str, profile: str) -> None:
     """Add or refresh [mcp_servers.overtone] as enabled, keeping any other keys the user added to it."""
     text, data = _read_codex_config(path)
     entry = _codex_entry(data) or {}
-    forwarded = list(entry.get("env_vars", []))
-    forwarded += [name for name in CODEX_FORWARDED_ENV_VARS if name not in forwarded]
-    values = {"command": command, "args": list(ARTIFACTS_MCP_ARGS), "env_vars": forwarded}
+    values = {"command": command, "args": _mcp_args(profile), "env_vars": _codex_env_vars(entry)}
     env = {"OVERTONE_CONFIG": str(paths.config_file)}
     env_table = (*_CODEX_TABLE, "env")
     table_paths = [p for p, _, _ in _toml_tables(_split_toml_lines(text))]
@@ -449,11 +508,18 @@ def _register_codex_entry(paths: OvertonePaths, path: Path, command: str) -> Non
     _write_codex_config(path, data, new_text)
 
 
-def _set_codex_enabled(path: Path, enabled: bool) -> bool:
+def _set_codex_enabled(path: Path, enabled: bool, profile: str | None = None) -> bool:
+    """Toggle an existing entry; with a profile, also bring its args and forwarded env_vars up to date."""
     text, data = _read_codex_config(path)
-    if _codex_entry(data) is None:
+    entry = _codex_entry(data)
+    if entry is None:
         return False
-    _write_codex_config(path, data, _toml_set_key(text, _CODEX_TABLE, "enabled", None if enabled else False))
+    new_text = _toml_set_key(text, _CODEX_TABLE, "enabled", None if enabled else False)
+    if profile is not None:
+        for key, value in (("args", _mcp_args(profile)), ("env_vars", _codex_env_vars(entry))):
+            if entry.get(key) != value:
+                new_text = _toml_set_key(new_text, _CODEX_TABLE, key, value)
+    _write_codex_config(path, data, new_text)
     return True
 
 
@@ -487,7 +553,9 @@ def _agent_targets(paths: OvertonePaths) -> dict[str, dict[str, str]]:
     }
 
 
-def _install_agent(paths: OvertonePaths, agent: str, command: str, backup_dir: Path, backups: list[str]) -> None:
+def _install_agent(
+    paths: OvertonePaths, agent: str, command: str, profile: str, backup_dir: Path, backups: list[str]
+) -> None:
     target = _agent_targets(paths)[agent]
     config_file, skill_dir = Path(target["config_file"]), Path(target["skill_dir"])
     for source, dest in ((config_file, backup_dir), (skill_dir / "SKILL.md", backup_dir / f"{agent}-skill")):
@@ -495,10 +563,10 @@ def _install_agent(paths: OvertonePaths, agent: str, command: str, backup_dir: P
         if b:
             backups.append(b)
     if agent == "claude_code":
-        _set_claude_entry(config_file, _build_claude_entry(paths, command))
+        _set_claude_entry(config_file, _build_claude_entry(paths, command, profile))
     else:
-        _register_codex_entry(paths, config_file, command)
-    _copy_skill_template(skill_dir, ARTIFACTS_SKILL_TEMPLATE_DIR)
+        _register_codex_entry(paths, config_file, command, profile)
+    _copy_skill_template(skill_dir, _skill_template_for(profile))
 
 
 def _parked_skill_dir(paths: OvertonePaths, agent: str) -> Path:
@@ -534,6 +602,7 @@ def _enable_agent(
     target: dict[str, str],
     command: str,
     explicit_command: str | None,
+    profile: str,
     backup_dir: Path,
 ) -> None:
     config_file, skill_dir = Path(target["config_file"]), Path(target["skill_dir"])
@@ -546,12 +615,15 @@ def _enable_agent(
                 entry = json.loads(parked_entry.read_text(encoding="utf-8"))
                 if explicit_command:
                     entry["command"] = explicit_command
+                entry["args"] = _mcp_args(profile)
             else:
-                entry = _build_claude_entry(paths, command)
+                entry = _build_claude_entry(paths, command, profile)
             _set_claude_entry(config_file, entry)
+        elif entry.get("args") != _mcp_args(profile):
+            _set_claude_entry(config_file, {**entry, "args": _mcp_args(profile)})
         parked_entry.unlink(missing_ok=True)
-    elif not _set_codex_enabled(config_file, True):
-        _register_codex_entry(paths, config_file, command)
+    elif not _set_codex_enabled(config_file, True, profile):
+        _register_codex_entry(paths, config_file, command, profile)
 
     parked = _parked_skill_dir(paths, agent)
     if parked.exists():
@@ -559,8 +631,9 @@ def _enable_agent(
             shutil.rmtree(skill_dir)
         skill_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(parked), str(skill_dir))
-    elif not skill_dir.exists():
-        _copy_skill_template(skill_dir, ARTIFACTS_SKILL_TEMPLATE_DIR)
+    # Replace SKILL.md so that it matches the profile; an edited one is kept in the backups.
+    _backup_file(skill_dir / "SKILL.md", backup_dir / f"{agent}-skill")
+    _copy_skill_template(skill_dir, _skill_template_for(profile))
 
 
 def _agent_status(paths: OvertonePaths, agent: str, record: dict[str, str] | None, detected: bool) -> dict[str, Any]:
@@ -589,6 +662,7 @@ def _agent_status(paths: OvertonePaths, agent: str, record: dict[str, str] | Non
         "mcp_registered": entry is not None,
         "mcp_disabled": disabled,
         "mcp_command": entry.get("command") if entry else None,
+        "mcp_profile": _profile_from_entry(entry),
         "skill_path": str(skill_file),
         "skill_active": skill_file.exists(),
         "error": error,
@@ -603,12 +677,17 @@ def install_overtone(
     link_cli: bool = True,
     include_claude: bool | None = None,
     include_codex: bool | None = None,
+    claude_profile: str | None = None,
+    codex_profile: str | None = None,
 ) -> dict[str, Any]:
     """Install Overtone config, Always-on Rule, Skill, MCP entry, and record manifest.
 
     Claude Code and Codex CLI are integrated when detected (include_* = None), forced on
-    or off otherwise. Their global instruction files (CLAUDE.md / AGENTS.md) are never touched.
+    off otherwise. Their global instruction files (CLAUDE.md / AGENTS.md) are never touched.
+    *_profile picks their MCP profile ('full' or 'artifacts'); see _resolve_profiles for the default.
     """
+    requested_profiles = {"claude_code": claude_profile, "codex_cli": codex_profile}
+    _validate_profile_args(requested_profiles)
     existing_manifest = load_manifest(paths) or {}
     now = _utc_now_iso()
     backup_dir = paths.backups_dir / f"install-{_utc_stamp()}"
@@ -629,9 +708,12 @@ def install_overtone(
             "state_dir: ~/.local/share/overtone/state",
             f"state_dir: {paths.state_dir}",
         )
+        # Left commented out: a value in the user's file would override --claude-profile / --codex-profile.
+        default_text = re.sub(r"(?m)^( +)(mcp_profile: artifacts)$", r"\1# \2", default_text)
         paths.config_file.write_text(default_text, encoding="utf-8")
         config_created = True
 
+    profiles = _resolve_profiles(paths, existing_manifest, requested_profiles)  # fails before anything is registered
     resolved_cmd = _resolve_mcp_command(paths, explicit=mcp_command)
     cli_linked = False
     if link_cli and os.path.isabs(resolved_cmd):
@@ -672,12 +754,13 @@ def install_overtone(
         if not (detected[agent] if include is None else include):
             continue
         try:
-            _install_agent(paths, agent, resolved_cmd, backup_dir, backups)
+            _install_agent(paths, agent, resolved_cmd, profiles[agent], backup_dir, backups)
         except (OSError, ValueError) as exc:
             warnings.append(f"{AGENT_LABELS[agent]} integration skipped: {exc}")
             continue
-        agents[agent] = _agent_targets(paths)[agent]
+        agents[agent] = {**_agent_targets(paths)[agent], "mcp_profile": profiles[agent]}
         integrated.append(agent)
+    warnings.extend(_ignored_profile_warnings(requested_profiles, integrated))
 
     managed_files = [str(paths.rule_file)]
     if cli_linked:
@@ -724,7 +807,11 @@ def install_overtone(
         "config_file": str(paths.config_file),
         **{
             agent: (
-                {"mcp_config": agents[agent]["config_file"], "skill": str(Path(agents[agent]["skill_dir"]) / "SKILL.md")}
+                {
+                    "mcp_config": agents[agent]["config_file"],
+                    "skill": str(Path(agents[agent]["skill_dir"]) / "SKILL.md"),
+                    "mcp_profile": profiles[agent],
+                }
                 if agent in integrated
                 else None
             )
@@ -789,11 +876,21 @@ def disable_overtone(paths: OvertonePaths) -> dict[str, Any]:
     }
 
 
-def enable_overtone(paths: OvertonePaths, *, mcp_command: str | None = None) -> dict[str, Any]:
+def enable_overtone(
+    paths: OvertonePaths,
+    *,
+    mcp_command: str | None = None,
+    claude_profile: str | None = None,
+    codex_profile: str | None = None,
+) -> dict[str, Any]:
+    """Re-activate a disabled installation, and bring Claude Code / Codex CLI to their configured MCP profile."""
+    requested_profiles = {"claude_code": claude_profile, "codex_cli": codex_profile}
+    _validate_profile_args(requested_profiles)
     manifest = load_manifest(paths)
     if manifest is None:
         raise RuntimeError(f"Overtone is not installed (manifest not found at {paths.manifest_path}). Run 'overtone install' first.")
 
+    profiles = _resolve_profiles(paths, manifest, requested_profiles)  # fails before anything is changed
     backup_dir = paths.backups_dir / f"enable-{_utc_stamp()}"
     resolved_cmd = mcp_command or manifest.get("mcp_command") or _resolve_mcp_command(paths)
 
@@ -830,10 +927,12 @@ def enable_overtone(paths: OvertonePaths, *, mcp_command: str | None = None) -> 
     warnings: list[str] = []
     for agent, target in manifest.get("agents", {}).items():
         try:
-            _enable_agent(paths, agent, target, resolved_cmd, mcp_command, backup_dir)
+            _enable_agent(paths, agent, target, resolved_cmd, mcp_command, profiles[agent], backup_dir)
+            target["mcp_profile"] = profiles[agent]
             enabled_agents.append(agent)
         except (OSError, ValueError) as exc:
             warnings.append(f"Failed enabling {AGENT_LABELS[agent]}: {exc}")
+    warnings.extend(_ignored_profile_warnings(requested_profiles, enabled_agents))
 
     manifest["enabled"] = True
     manifest["updated_at"] = _utc_now_iso()
@@ -943,6 +1042,7 @@ def get_status(paths: OvertonePaths) -> dict[str, Any]:
     mcp_registered = False
     mcp_disabled = False
     mcp_command: str | None = None
+    mcp_profile: str | None = None
 
     if paths.mcp_config_file.exists():
         try:
@@ -953,6 +1053,7 @@ def get_status(paths: OvertonePaths) -> dict[str, Any]:
                 mcp_registered = True
                 mcp_disabled = bool(entry.get("disabled", False))
                 mcp_command = entry.get("command")
+                mcp_profile = _profile_from_entry(entry)
         except Exception:
             pass
 
@@ -982,6 +1083,7 @@ def get_status(paths: OvertonePaths) -> dict[str, Any]:
             "mcp_registered": mcp_registered,
             "mcp_disabled": mcp_disabled,
             "mcp_command": mcp_command,
+            "mcp_profile": mcp_profile,
             "rule_path": str(paths.rule_file),
             "rule_active": rule_active,
             "skill_path": str(paths.skill_dir / "SKILL.md"),
