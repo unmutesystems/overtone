@@ -11,7 +11,7 @@ import { AnalyticsView } from "./components/AnalyticsView";
 import { ArtifactsView } from "./components/ArtifactsView";
 import { ORCHESTRATION_TABS, OrchestrationTabs, OrchestrationView } from "./components/OrchestrationView";
 import { Empty, ErrorBoundary, errorText, Icon, useThrottled } from "./components/shared";
-import { concerns, terminalStatus, type TerminalStatus } from "./components/terminalStatus";
+import { concerns, latestTerminalFailureAt, terminalStatus, type TerminalStatus } from "./components/terminalStatus";
 import "./components/nav-badges.css";
 import { useEventStream } from "./components/useEventStream";
 import { ConcurrencyMeter } from "./components/ConcurrencyMeter";
@@ -291,7 +291,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
       const id = s.terminal_id;
       const output = Date.parse(s.last_output_at || s.created_at);
       const previous = seenAt[id] ?? output;
-      const timestamp = s === viewed ? Math.max(previous, output, now) : previous;
+      const timestamp = s === viewed ? Math.max(previous, output, now, latestTerminalFailureAt(s, agents)) : previous;
       if (timestamp !== seenAt[id] && Number.isFinite(timestamp)) {
         next[id] = timestamp;
         changed = true;
@@ -308,7 +308,7 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     if (viewed && unread.some((n) => concerns(n, viewed))) {
       setUnread((list) => list.filter((n) => !concerns(n, viewed)));
     }
-  }, [sessions, active, viewedId, clock, clockSkew, unread, seenAt]);
+  }, [sessions, agents, active, viewedId, clock, clockSkew, unread, seenAt]);
 
   const counts = useMemo(() => {
     const statuses = new Map<string, TerminalStatus>();
