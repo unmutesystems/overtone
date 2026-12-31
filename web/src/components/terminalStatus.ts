@@ -12,7 +12,7 @@ export const DOTS = {
 export type Dot = keyof typeof DOTS;
 export type TerminalStatus = { dot: Dot; reason?: string; subagents: number };
 
-const WORKING_MS = 6000;
+export const WORKING_MS = 6000;
 const failures = new Set(["failed", "timeout", "auth_rejected", "billing_rejected"]);
 export const trimSlash = (path: string) => path.replace(/(.)\/+$/, "$1");
 
@@ -25,9 +25,13 @@ function localAgents(s: TerminalSession, agents: AgentSummary[]): AgentSummary[]
   return agents.filter((a) => [a.repo_path, a.worktree_path].some((p) => p && trimSlash(p) === cwd));
 }
 
-function agentFinishedAt(a: AgentSummary): number {
-  const ts = Date.parse(a.finished_at ?? a.updated_at);
+function parseTimestamp(iso: string | null | undefined): number {
+  const ts = iso ? Date.parse(iso) : NaN;
   return Number.isFinite(ts) ? ts : 0;
+}
+
+function agentFinishedAt(a: AgentSummary): number {
+  return parseTimestamp(a.finished_at ?? a.updated_at);
 }
 
 /** Latest finish timestamp among failed or usage-limit-stopped subagents for this terminal. */
@@ -44,13 +48,31 @@ export function latestTerminalFailureAt(s: TerminalSession, agents: AgentSummary
 
 /** Both timestamps are milliseconds on the server clock. */
 export function terminalStatus(
-  s: TerminalSession, agents: AgentSummary[], unread: HookNotification[], seenAt: number, now: number
+  s: TerminalSession,
+  agents: AgentSummary[],
+  unread: HookNotification[],
+  seenAt: number,
+  now: number,
+  errorClearedAt = 0,
 ): TerminalStatus {
   const local = localAgents(s, agents);
   const subagents = local.filter((a) => isActive(a.status)).length;
-  // Ignore failures and stopped tasks that predate this terminal or were already seen.
-  const createdAt = Date.parse(s.created_at) || 0;
-  const cutoff = Math.max(createdAt, Number.isFinite(seenAt) ? seenAt : 0);
+  // A newer running/completed subagent supersedes earlier stopped/failed subagents.
+  let latestWorkAt = 0;
+  for (const a of local) {
+    if (isRunning(a.status) || a.status === "completed") {
+      const ts = parseTimestamp(a.started_at ?? a.created_at);
+      if (ts > latestWorkAt) latestWorkAt = ts;
+    }
+  }
+  // Ignore failures and stopped tasks that predate this terminal, were seen, or were superseded by newer work.
+  const createdAt = parseTimestamp(s.created_at);
+  const cutoff = Math.max(
+    createdAt,
+    Number.isFinite(seenAt) ? seenAt : 0,
+    Number.isFinite(errorClearedAt) ? errorClearedAt : 0,
+    latestWorkAt,
+  );
   const unseen = (a: AgentSummary) => agentFinishedAt(a) > cutoff;
   if (s.exit_code !== null && s.exit_code !== 0) return { dot: "error", subagents };
   if (local.some((a) => a.status === "rate_limited" || (a.status === "usage_limit_stopped" && unseen(a)))) {

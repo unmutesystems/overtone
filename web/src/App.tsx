@@ -11,7 +11,7 @@ import { AnalyticsView } from "./components/AnalyticsView";
 import { ArtifactsView } from "./components/ArtifactsView";
 import { ORCHESTRATION_TABS, OrchestrationTabs, OrchestrationView } from "./components/OrchestrationView";
 import { Empty, ErrorBoundary, errorText, Icon, useThrottled } from "./components/shared";
-import { concerns, latestTerminalFailureAt, terminalStatus, type TerminalStatus } from "./components/terminalStatus";
+import { concerns, latestTerminalFailureAt, terminalStatus, WORKING_MS, type TerminalStatus } from "./components/terminalStatus";
 import "./components/nav-badges.css";
 import { useEventStream } from "./components/useEventStream";
 import { ConcurrencyMeter } from "./components/ConcurrencyMeter";
@@ -205,10 +205,11 @@ function useArtifacts(
 }
 
 const TERMINAL_SEEN_KEY = "overtone.terminal.seenAt";
+const TERMINAL_ERROR_CLEARED_KEY = "overtone.terminal.errorClearedAt";
 
-function loadTerminalSeen(): Record<string, number> {
+function loadTimestamps(key: string): Record<string, number> {
   try {
-    const stored = JSON.parse(localStorage.getItem(TERMINAL_SEEN_KEY) ?? "{}");
+    const stored = JSON.parse(localStorage.getItem(key) ?? "{}");
     return Object.fromEntries(Object.entries(stored).filter(([, value]) => Number.isFinite(value))) as Record<string, number>;
   } catch {
     return {};
@@ -217,7 +218,9 @@ function loadTerminalSeen(): Record<string, number> {
 
 function useTerminals(agents: AgentSummary[], active: boolean, selected: string | null, background: boolean) {
   const [unread, setUnread] = useState<HookNotification[]>([]);
-  const [seenAt, setSeenAt] = useState(loadTerminalSeen);
+  const [seenAt, setSeenAt] = useState(() => loadTimestamps(TERMINAL_SEEN_KEY));
+  const [errorClearedAt, setErrorClearedAt] = useState(() => loadTimestamps(TERMINAL_ERROR_CLEARED_KEY));
+  const prevOutputAt = useRef(new Map<string, number>());
   const [viewedId, setViewedId] = useState<string | null>(null);
   const [clock, setClock] = useState(Date.now);
   const [sessions, setSessions] = useState<TerminalSession[] | null>(null);
@@ -286,15 +289,28 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     const viewed = active && !document.hidden && document.hasFocus() ? sessions.find((s) => s.terminal_id === viewedId) : undefined;
     const now = clock + clockSkew;
     const next = { ...seenAt };
+    const nextCleared = { ...errorClearedAt };
     let changed = false;
+    let clearedChanged = false;
     for (const s of sessions) {
       const id = s.terminal_id;
       const output = Date.parse(s.last_output_at || s.created_at);
       const previous = seenAt[id] ?? output;
-      const timestamp = s === viewed ? Math.max(previous, output, now, latestTerminalFailureAt(s, agents)) : previous;
+      const latestFailure = latestTerminalFailureAt(s, agents);
+      const timestamp = s === viewed ? Math.max(previous, output, now, latestFailure) : previous;
       if (timestamp !== seenAt[id] && Number.isFinite(timestamp)) {
         next[id] = timestamp;
         changed = true;
+      }
+      // When a terminal starts working again (blue) after a quiet gap, clear earlier subagent errors
+      // without marking the new output itself as seen.
+      const prevOutput = prevOutputAt.current.get(id);
+      if (Number.isFinite(output)) {
+        if (prevOutput !== undefined && output - prevOutput >= WORKING_MS && now - output < WORKING_MS && latestFailure > (nextCleared[id] ?? 0)) {
+          nextCleared[id] = latestFailure;
+          clearedChanged = true;
+        }
+        prevOutputAt.current.set(id, output);
       }
     }
     if (changed) {
@@ -305,10 +321,18 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
         // Keep tracking reads in memory when storage is unavailable.
       }
     }
+    if (clearedChanged) {
+      setErrorClearedAt(nextCleared);
+      try {
+        localStorage.setItem(TERMINAL_ERROR_CLEARED_KEY, JSON.stringify(nextCleared));
+      } catch {
+        // Keep tracking cleared errors in memory when storage is unavailable.
+      }
+    }
     if (viewed && unread.some((n) => concerns(n, viewed))) {
       setUnread((list) => list.filter((n) => !concerns(n, viewed)));
     }
-  }, [sessions, agents, active, viewedId, clock, clockSkew, unread, seenAt]);
+  }, [sessions, agents, active, viewedId, clock, clockSkew, unread, seenAt, errorClearedAt]);
 
   const counts = useMemo(() => {
     const statuses = new Map<string, TerminalStatus>();
@@ -316,13 +340,20 @@ function useTerminals(agents: AgentSummary[], active: boolean, selected: string 
     let readyCount = 0;
     let errorCount = 0;
     for (const s of sessions ?? []) {
-      const status = terminalStatus(s, agents, unread, seenAt[s.terminal_id] ?? Date.parse(s.last_output_at), now);
+      const status = terminalStatus(
+        s,
+        agents,
+        unread,
+        seenAt[s.terminal_id] ?? Date.parse(s.last_output_at || s.created_at),
+        now,
+        errorClearedAt[s.terminal_id] ?? 0,
+      );
       statuses.set(s.terminal_id, status);
       if (status.dot === "ready") readyCount++;
       if (status.dot === "error") errorCount++;
     }
     return { statuses, readyCount, errorCount };
-  }, [agents, sessions, clock, clockSkew, unread, seenAt]);
+  }, [agents, sessions, clock, clockSkew, unread, seenAt, errorClearedAt]);
   return { ...counts, unread, viewedId, sessions, availablePresets, updateSessions, onView, setUnread, error, reload };
 }
 
