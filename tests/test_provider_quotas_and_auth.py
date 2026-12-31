@@ -20,6 +20,7 @@ from overtone.telemetry import (
     parse_agy_login_status,
     parse_claude_auth_status,
     parse_claude_stream_json_line,
+    parse_codex_app_server_rate_limits,
     read_codex_account,
 )
 from tests.conftest import make_mock_registry, make_test_config
@@ -149,6 +150,88 @@ async def test_codex_session_rate_limits(tmp_path: Path):
     )
     assert later["groups"][0]["buckets"][0]["remaining_fraction"] is None
     assert await CodexQuotaCollector(tmp_path / "none").collect() is None
+
+
+async def test_codex_app_server_live_quota_and_fallback(tmp_path: Path, monkeypatch):
+    sessions = tmp_path / "sessions"
+    _write_session(
+        sessions / "2026/01/01/old.jsonl",
+        "2026-01-01T00:00:00Z",
+        {"primary": {"used_percent": 50.0, "window_minutes": 10080, "resets_at": FUTURE}, "plan_type": "pro"},
+    )
+
+    fake_codex = tmp_path / "fake-codex"
+    fake_codex.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] != ["app-server"]:
+    sys.exit(2)
+if os.environ.get("OPENAI_API_KEY"):
+    sys.exit(3)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"id": msg["id"], "result": {{"userAgent": "fake"}}}}), flush=True)
+    elif method == "account/rateLimits/read":
+        # Interleave a server notification before the response to verify skipping.
+        print(json.dumps({{"method": "account/rateLimits/updated", "params": {{}}}}), flush=True)
+        print(json.dumps({{
+            "id": msg["id"],
+            "result": {{
+                "rateLimits": {{
+                    "limitId": "codex",
+                    "limitName": None,
+                    "primary": {{"usedPercent": 2, "windowDurationMins": 10080, "resetsAt": {FUTURE}}},
+                    "secondary": {{"usedPercent": 15, "windowDurationMins": 300, "resetsAt": {FUTURE}}},
+                    "planType": "pro",
+                }},
+                "rateLimitsByLimitId": {{
+                    "codex": {{
+                        "limitId": "codex",
+                        "limitName": None,
+                        "primary": {{"usedPercent": 2, "windowDurationMins": 10080, "resetsAt": {FUTURE}}},
+                        "planType": "pro",
+                    }},
+                    "codex-spark": {{
+                        "limitId": "codex-spark",
+                        "limitName": "Spark",
+                        "primary": {{"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": {FUTURE}}},
+                        "planType": "pro",
+                    }},
+                }},
+            }},
+        }}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-be-stripped")
+
+    collector = CodexQuotaCollector(sessions, binary=str(fake_codex))
+    snapshot = await collector.collect()
+    assert snapshot is not None
+    assert snapshot["source"] == "codex_app_server"
+    assert snapshot["plan_type"] == "pro"
+    assert [g["name"] for g in snapshot["groups"]] == ["Codex subscription", "Spark"]
+    buckets = _buckets(snapshot)
+    assert buckets["codex-primary"]["remaining_fraction"] == 0.98
+    assert buckets["codex-primary"]["window"] == "7d"
+    assert buckets["codex-secondary"]["remaining_fraction"] == 0.85
+    assert buckets["codex-secondary"]["window"] == "5h"
+    assert buckets["codex-spark-primary"]["remaining_fraction"] == 0.9
+
+    # Failing app-server falls back cleanly to the local session JSONL log.
+    broken_codex = tmp_path / "broken-codex"
+    broken_codex.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    broken_codex.chmod(0o755)
+    fallback = await CodexQuotaCollector(sessions, binary=str(broken_codex)).collect()
+    assert fallback is not None
+    assert fallback["source"] == "codex_session_log"
+    assert _buckets(fallback)["codex-primary"]["remaining_fraction"] == 0.5
+
+    # Unusable payloads return None cleanly.
+    assert parse_codex_app_server_rate_limits({}, observed_at=NOW.isoformat()) is None
 
 
 class _FakeAdapter:

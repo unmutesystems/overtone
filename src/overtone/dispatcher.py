@@ -201,7 +201,11 @@ class AgentDispatcher:
         self.agy_collector = AgyUsageCollector(
             cache_seconds=self.config.telemetry.agy_usage_cache_seconds, binary=self.config.agy_cli.binary
         )
-        self.codex_collector = CodexQuotaCollector()
+        self.codex_collector = CodexQuotaCollector(
+            binary=self.config.codex_cli.binary
+            if any(m.provider == "codex_cli" for m in self.config.models.values())
+            else None,
+        )
         self.account_collector = ProviderAccountCollector(
             collect_agy=self.config.telemetry.collect_agy_usage,
             claude_binary=self.config.claude_code.binary if self._enabled_models("claude_code") else None,

@@ -18,7 +18,12 @@ from typing import Any, Awaitable, Callable
 
 from overtone.config import DispatcherConfig, ModelPricing
 from overtone.models import TelemetryEvent, UsageInfo
-from overtone.security import CLAUDE_PAYG_BLOCKED_ENV_VARS, build_isolated_env, redact_secrets
+from overtone.security import (
+    CLAUDE_PAYG_BLOCKED_ENV_VARS,
+    CODEX_PAYG_BLOCKED_ENV_VARS,
+    build_isolated_env,
+    redact_secrets,
+)
 
 _ISO_TS_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\b")
 _CLOCK_RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?")
@@ -943,19 +948,28 @@ def collect_claude_quota_history_in_logs(
     return sorted(found, key=lambda s: _parse_iso(s["collected_at"]))
 
 
-def parse_codex_rate_limits(rate_limits: Any, *, observed_at: str) -> dict[str, Any] | None:
-    """Turn a Codex session `rate_limits` object into a ProviderQuota snapshot (None if unusable)."""
+def _pick(mapping: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def parse_codex_rate_limits(
+    rate_limits: Any, *, observed_at: str, source: str = "codex_session_log"
+) -> dict[str, Any] | None:
+    """Turn a Codex `rate_limits` object (session log snake_case or app-server camelCase) into a ProviderQuota snapshot."""
     if not isinstance(rate_limits, dict):
         return None
-    limit_id = str(rate_limits.get("limit_id") or "codex")
+    limit_id = str(_pick(rate_limits, "limit_id", "limitId") or "codex")
     buckets: list[dict[str, Any]] = []
     for slot in ("primary", "secondary"):
         window = rate_limits.get(slot)
         if not isinstance(window, dict):
             continue
-        used = window.get("used_percent")
-        minutes = window.get("window_minutes")
-        if isinstance(minutes, int) and minutes > 0:
+        used = _pick(window, "used_percent", "usedPercent")
+        minutes = _pick(window, "window_minutes", "windowDurationMins")
+        if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
             if minutes % 1440 == 0:
                 label = f"{minutes // 1440}d"
             elif minutes % 60 == 0:
@@ -964,44 +978,194 @@ def parse_codex_rate_limits(rate_limits: Any, *, observed_at: str) -> dict[str, 
                 label = f"{minutes}m"
         else:
             label = slot
-        resets_at = _to_utc_iso(window.get("resets_at"))
-        relative = window.get("resets_in_seconds")
-        if resets_at is None and isinstance(relative, (int, float)):
+        resets_at = _to_utc_iso(_pick(window, "resets_at", "resetsAt"))
+        relative = _pick(window, "resets_in_seconds", "resetsInSeconds")
+        if resets_at is None and isinstance(relative, (int, float)) and not isinstance(relative, bool):
             resets_at = (_parse_iso(observed_at) + timedelta(seconds=relative)).isoformat()
         buckets.append(
             {
                 "id": f"{limit_id}-{slot}",
                 "name": _WINDOW_NAMES.get(label, f"{label} Limit Remaining"),
                 "window": label,
-                "remaining_fraction": _clamp_fraction(1.0 - used / 100.0) if isinstance(used, (int, float)) else None,
+                "remaining_fraction": (
+                    _clamp_fraction(1.0 - used / 100.0)
+                    if isinstance(used, (int, float)) and not isinstance(used, bool)
+                    else None
+                ),
                 "reset_time": resets_at,
             }
         )
     if not buckets:
         return None
-    plan_type = rate_limits.get("plan_type")
+    plan_type = _pick(rate_limits, "plan_type", "planType")
+    limit_name = _pick(rate_limits, "limit_name", "limitName")
     return {
         "provider": "codex",
-        "groups": [{"name": str(rate_limits.get("limit_name") or "Codex subscription"), "buckets": buckets}],
+        "groups": [{"name": str(limit_name or "Codex subscription"), "buckets": buckets}],
         "collected_at": observed_at,
-        "source": "codex_session_log",
+        "source": source,
         "plan_type": str(plan_type) if plan_type else None,
     }
 
 
-class CodexQuotaCollector:
-    """Passively reads the latest `rate_limits` from local Codex session JSONL files (zero LLM calls)."""
+def parse_codex_app_server_rate_limits(result: Any, *, observed_at: str) -> dict[str, Any] | None:
+    """Turn a `codex app-server` `account/rateLimits/read` result into a ProviderQuota snapshot."""
+    if not isinstance(result, dict):
+        return None
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    primary_rl = result.get("rateLimits")
+    if isinstance(primary_rl, dict):
+        entries.append(primary_rl)
+        seen_ids.add(str(_pick(primary_rl, "limit_id", "limitId") or "codex"))
+    by_id = result.get("rateLimitsByLimitId")
+    if isinstance(by_id, dict):
+        for key, item in by_id.items():
+            if not isinstance(item, dict):
+                continue
+            item_id = str(_pick(item, "limit_id", "limitId") or key or "codex")
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            entries.append(item)
 
-    def __init__(self, sessions_dir: Path | None = None, *, cache_seconds: int = 60, max_files: int = 20) -> None:
+    groups: list[dict[str, Any]] = []
+    plan_type: str | None = None
+    for entry in entries:
+        parsed = parse_codex_rate_limits(entry, observed_at=observed_at, source="codex_app_server")
+        if not parsed:
+            continue
+        groups.extend(parsed["groups"])
+        if plan_type is None and parsed.get("plan_type"):
+            plan_type = parsed["plan_type"]
+    if not groups:
+        return None
+    return {
+        "provider": "codex",
+        "groups": groups,
+        "collected_at": observed_at,
+        "source": "codex_app_server",
+        "plan_type": plan_type,
+    }
+
+
+class CodexQuotaCollector:
+    """Reads live Codex rate limits via `codex app-server` (zero LLM calls), falling back to session JSONL logs."""
+
+    def __init__(
+        self,
+        sessions_dir: Path | None = None,
+        *,
+        cache_seconds: int = 60,
+        max_files: int = 20,
+        binary: str | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
         codex_home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
         self.sessions_dir = Path(sessions_dir) if sessions_dir else Path(codex_home) / "sessions"
         self.cache_seconds = cache_seconds
         self.max_files = max_files
+        self.binary = binary
+        self.timeout_seconds = timeout_seconds
         self._cached: dict[str, Any] | None = None
         self._cached_at: float | None = None
+        self._lock: asyncio.Lock | None = None
 
     def invalidate(self) -> None:
         self._cached_at = None
+
+    def _find_codex(self) -> str | None:
+        if not self.binary:
+            return None
+        found = shutil.which(self.binary)
+        if found:
+            return found
+        local = Path.home() / ".local" / "bin" / self.binary
+        if local.is_file():
+            return str(local)
+        return None
+
+    async def _fetch_live(self) -> dict[str, Any] | None:
+        codex_bin = self._find_codex()
+        if not codex_bin:
+            return None
+        env = build_isolated_env(strip_vars=CODEX_PAYG_BLOCKED_ENV_VARS)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                codex_bin,
+                "app-server",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+        except OSError:
+            return None
+
+        async def _send(obj: dict[str, Any]) -> None:
+            assert proc.stdin is not None
+            proc.stdin.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+        async def _read_response(req_id: int) -> dict[str, Any] | None:
+            assert proc.stdout is not None
+            for _ in range(64):
+                raw = await proc.stdout.readline()
+                if not raw:
+                    return None
+                try:
+                    msg = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    return msg
+            return None
+
+        async def _query() -> dict[str, Any] | None:
+            await _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"clientInfo": {"name": "overtone", "version": "1.0"}},
+                }
+            )
+            init_resp = await _read_response(1)
+            if not init_resp or "error" in init_resp:
+                return None
+            await _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            await _send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
+            rl_resp = await _read_response(2)
+            if not rl_resp or "error" in rl_resp:
+                return None
+            return parse_codex_app_server_rate_limits(
+                rl_resp.get("result"),
+                observed_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        try:
+            return await asyncio.wait_for(_query(), timeout=self.timeout_seconds)
+        except Exception:
+            return None
+        finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
 
     def _scan(self) -> dict[str, Any] | None:
         best: dict[str, Any] | None = None
@@ -1065,9 +1229,16 @@ class CodexQuotaCollector:
         now = time.monotonic()
         if not force and self._cached_at is not None and (now - self._cached_at) < self.cache_seconds:
             return self._cached
-        self._cached = await asyncio.to_thread(self._scan)
-        self._cached_at = now
-        return self._cached
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            now = time.monotonic()
+            if not force and self._cached_at is not None and (now - self._cached_at) < self.cache_seconds:
+                return self._cached
+            live = await self._fetch_live()
+            self._cached = live if live is not None else await asyncio.to_thread(self._scan)
+            self._cached_at = time.monotonic()
+            return self._cached
 
 
 class AgyUsageCollector:
