@@ -3,6 +3,26 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.3.0] - 2026-12-31
+
+### Claude Code & Codex CLI Full Orchestration Profile
+
+- Added configurable per-client MCP profiles via `integrations.claude_code.mcp_profile` and `integrations.codex_cli.mcp_profile` (`artifacts` | `full`) in `config.yaml`, plus `--claude-profile` / `--codex-profile` options on `overtone install` and `overtone enable`.
+- Persists `full` / `artifacts` across `install`, `enable`, `disable`, and `upgrade`, installs a self-contained full orchestration + Artifacts skill (`assets/skills/overtone-full/SKILL.md`) without touching `CLAUDE.md` or `AGENTS.md`, preserves all recursion guards (`OVERTONE_SUBAGENT=1`, Codex `env_vars`, Claude `mcp__overtone__*` block), and reports the active profile in `overtone status` and `overtone install`.
+
+### Quota Burndown Charts & Aligned Provider Cards
+
+- Added passive, low-load SQLite quota history recording (`provider_quota_history`, 30-minute default sampler `telemetry.quota_sample_interval_seconds`, one-time startup seeding from existing Claude/Codex logs) and `GET /api/analytics/quota-history`.
+- Embedded compact inline-SVG **Quota Burndown** charts (ideal pace line, actual remaining curve, pace projection badge) directly beneath each active quota meter bar inside **Provider Quotas & Auth**.
+- Aligned the 3 provider cards across columns on desktop using CSS `subgrid` with uniform quota block heights, and hid the redundant `OK` badge on healthy cards (showing badges only when uninstalled or auth fails).
+
+### Topbar Concurrency Meter, Notifications & Terminals UX
+
+- Added live-resizable, SQLite-persisted global concurrency (`PATCH /api/system/concurrency`) and replaced the topbar `0/6` counter with a borderless, variable-width **discrete slot meter** and popover adjuster; removed the redundant top-right refresh button.
+- Wired real browser/OS notifications when the bell is enabled for terminal ready-for-input, terminal error/rate-limit, new response-required Artifacts, unfocused windows, plus an immediate confirmation notification when enabling.
+- Removed the fixed `900px` cap on the Terminals right pane (Artifacts / Files / Reader / Shell), dynamically allowing it to expand up to the main terminal pane's minimum width.
+- Fixed release notes caching in `updater.py` so newly installed releases immediately invalidate stale caches and surface bundled changelog notes.
+
 ## [1.2.1] - 2026-12-30
 
 ### Usage & Models UI
