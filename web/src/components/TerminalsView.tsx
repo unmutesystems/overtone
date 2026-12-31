@@ -825,7 +825,6 @@ export function TerminalsView({
             + Add new
           </button>
           <ul className="term-list">
-            {groups[0]?.pinned && <li className="term-pinned-label">Pinned</li>}
             {groups.map(({ name, pinned, rows, collapsed }) => {
               const projectLabel = name === UNCATEGORIZED ? "Uncategorized" : name;
               const action = `${pinned ? "Unpin" : "Pin"} project ${projectLabel}`;
