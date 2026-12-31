@@ -17,7 +17,7 @@ from typing import Any
 
 from overtone import __version__
 from overtone.cleanup import CLEANUP_TARGETS, get_storage_summary, run_storage_cleanup
-from overtone.config import DEFAULT_CONFIG_DIR, DEFAULT_INSTALL_DIR, load_config
+from overtone.config import DEFAULT_CONFIG_DIR, DEFAULT_INSTALL_DIR, VALID_MCP_PROFILES, load_config
 from overtone.daemon import probe_daemon_health, read_daemon_pid, start_daemon, stop_daemon
 from overtone.dispatcher import AgentDispatcher
 from overtone.lifecycle import (
@@ -97,7 +97,8 @@ def _print_status_human(
             continue
         print(f"{label} integration:")
         state = "disabled" if agent["mcp_disabled"] else ("enabled" if agent["mcp_registered"] else "missing")
-        print(f"  MCP server  : overtone ({state}) -> {agent['mcp_config']}")
+        profile = f", profile: {agent['mcp_profile']}" if agent.get("mcp_profile") else ""
+        print(f"  MCP server  : overtone ({state}{profile}) -> {agent['mcp_config']}")
         print(f"  Skill       : {'active' if agent['skill_active'] else 'inactive'} -> {agent['skill_path']}")
         if agent["error"]:
             print(f"  ! {agent['error']}")
@@ -146,6 +147,8 @@ def _cmd_install(args: argparse.Namespace) -> int:
         mcp_command=args.mcp_command,
         reset_config=args.reset_config,
         link_cli=not args.no_cli_link,
+        claude_profile=args.claude_profile,
+        codex_profile=args.codex_profile,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -156,7 +159,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print(f"  Global Skill: {res['skill']}")
         for key, label in (("claude_code", "Claude Code"), ("codex_cli", "Codex CLI")):
             if res[key]:
-                print(f"  {label:<12}: {res[key]['mcp_config']} (server: overtone, artifacts), skill {res[key]['skill']}")
+                print(f"  {label:<12}: {res[key]['mcp_config']} (server: overtone, profile: {res[key]['mcp_profile']}), skill {res[key]['skill']}")
             else:
                 print(f"  {label:<12}: not integrated")
         print(f"  User config : {res['config_file']}")
@@ -168,11 +171,18 @@ def _cmd_install(args: argparse.Namespace) -> int:
 
 def _cmd_enable(args: argparse.Namespace) -> int:
     paths = _paths_from_args(args)
-    res = enable_overtone(paths, mcp_command=args.mcp_command)
+    res = enable_overtone(
+        paths,
+        mcp_command=args.mcp_command,
+        claude_profile=args.claude_profile,
+        codex_profile=args.codex_profile,
+    )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print("Overtone enabled (MCP server, Always-on Rule, and Skill are active).")
+        for warning in res["warnings"]:
+            print(f"  ! {warning}")
     return 0
 
 
@@ -578,6 +588,15 @@ def _add_path_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", help="Output JSON")
 
 
+def _add_profile_args(p: argparse.ArgumentParser) -> None:
+    for flag, label in (("--claude-profile", "Claude Code"), ("--codex-profile", "Codex CLI")):
+        p.add_argument(
+            flag,
+            choices=VALID_MCP_PROFILES,
+            help=f"MCP profile for {label} (default: config.yaml integrations, else the current one, else artifacts)",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="overtone", description="Overtone multi-model coding agent orchestration CLI")
     parser.add_argument("--version", action="version", version=f"overtone {__version__}")
@@ -589,10 +608,12 @@ def main(argv: list[str] | None = None) -> int:
     p_install.add_argument("--mcp-command", help="Explicit command path for MCP server registration")
     p_install.add_argument("--reset-config", action="store_true", help="Overwrite ~/.config/overtone/config.yaml with defaults")
     p_install.add_argument("--no-cli-link", action="store_true", help="Skip creating ~/.local/bin/overtone symlink")
+    _add_profile_args(p_install)
 
     p_enable = sub.add_parser("enable", help="Enable Overtone MCP server, Always-on Rule, and Skill")
     _add_path_args(p_enable)
     p_enable.add_argument("--mcp-command", help="Optional explicit command path if re-creating MCP entry")
+    _add_profile_args(p_enable)
 
     p_disable = sub.add_parser("disable", help="Temporarily disable Overtone without removing data or config")
     _add_path_args(p_disable)

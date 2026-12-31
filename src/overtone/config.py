@@ -15,6 +15,8 @@ DEFAULT_INSTALL_DIR = Path.home() / ".local" / "share" / "overtone"
 DEFAULT_STATE_DIR = DEFAULT_INSTALL_DIR / "state"
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "overtone"
 USER_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.yaml"
+# MCP server profiles a client integration can be registered with (`overtone serve --profile ...`).
+VALID_MCP_PROFILES = ("full", "artifacts")
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,21 @@ class AgyCliConfig:
 
 
 @dataclass(frozen=True)
+class ClientIntegrationConfig:
+    mcp_profile: str = "artifacts"
+
+    def __post_init__(self) -> None:
+        if self.mcp_profile not in VALID_MCP_PROFILES:
+            raise ValueError(f"mcp_profile must be 'full' or 'artifacts', got {self.mcp_profile!r}")
+
+
+@dataclass(frozen=True)
+class IntegrationsConfig:
+    claude_code: ClientIntegrationConfig = field(default_factory=ClientIntegrationConfig)
+    codex_cli: ClientIntegrationConfig = field(default_factory=ClientIntegrationConfig)
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     name: str
     provider: str
@@ -148,6 +165,7 @@ class DispatcherConfig:
     claude_code: ClaudeCodeConfig = field(default_factory=ClaudeCodeConfig)
     codex_cli: CodexCliConfig = field(default_factory=CodexCliConfig)
     agy_cli: AgyCliConfig = field(default_factory=AgyCliConfig)
+    integrations: IntegrationsConfig = field(default_factory=IntegrationsConfig)
     models: dict[str, ModelConfig] = field(default_factory=dict)
     config_source: str = ""
 
@@ -260,6 +278,49 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Config file must contain a YAML mapping: {path}")
     return data
+
+
+def _integration_entries(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The `integrations.<client>` mappings of a parsed config; missing or empty ones are {}."""
+    section = raw.get("integrations")
+    if section is None:
+        section = {}
+    if not isinstance(section, dict):
+        raise ValueError("integrations must be a mapping")
+    entries: dict[str, dict[str, Any]] = {}
+    for client in ("claude_code", "codex_cli"):
+        entry = section.get(client)
+        if entry is None:
+            entry = {}
+        if not isinstance(entry, dict):
+            raise ValueError(f"integrations.{client} must be a mapping")
+        entries[client] = entry
+    return entries
+
+
+def _parse_integrations(raw: dict[str, Any]) -> IntegrationsConfig:
+    clients: dict[str, ClientIntegrationConfig] = {}
+    for client, entry in _integration_entries(raw).items():
+        profile = entry.get("mcp_profile")
+        if profile is None:
+            profile = "artifacts"
+        if profile not in VALID_MCP_PROFILES:
+            raise ValueError(f"integrations.{client}.mcp_profile must be 'full' or 'artifacts', got {profile!r}")
+        clients[client] = ClientIntegrationConfig(mcp_profile=profile)
+    return IntegrationsConfig(**clients)
+
+
+def explicit_mcp_profiles(config_path: str | Path) -> dict[str, str]:
+    """MCP profiles written in this config file itself (not inherited from the defaults), after validating it."""
+    path = Path(config_path).expanduser()
+    if not path.exists():
+        return {}
+    try:
+        load_config(path)
+        entries = _integration_entries(_load_yaml(path))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
+    return {client: entry["mcp_profile"] for client, entry in entries.items() if entry.get("mcp_profile") is not None}
 
 
 def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
@@ -419,6 +480,7 @@ def load_config(config_path: str | Path | None = None) -> DispatcherConfig:
         claude_code=claude_code,
         codex_cli=codex_cli,
         agy_cli=agy_cli,
+        integrations=_parse_integrations(raw),
         models=models,
         config_source=" + ".join(sources),
     )

@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import threading
 import time
+import tomllib
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -535,6 +536,44 @@ def test_upgrade_keeps_overtone_disabled(
     perform_upgrade(cfg, installation.paths)
     assert "--no-cli-link" in installation.ran("overtone", "install")[0]
     assert len(installation.ran("overtone", "disable")) == 1
+
+
+@pytest.mark.parametrize("source", ["config", "manifest"])
+def test_upgrade_keeps_the_full_mcp_profile(
+    cfg: DispatcherConfig,
+    cdn: ReleaseServer,
+    installation: FakeInstallation,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    monkeypatch.setattr("overtone.lifecycle.shutil.which", lambda _name: None)
+    paths = installation.paths
+    if source == "config":
+        paths.config_file.write_text(
+            "integrations:\n  claude_code: {mcp_profile: full}\n  codex_cli: {mcp_profile: full}\n"
+        )
+        install_overtone(paths, include_claude=True, include_codex=True, link_cli=False)
+    else:
+        install_overtone(
+            paths, include_claude=True, include_codex=True, link_cli=False, claude_profile="full", codex_profile="full"
+        )
+    fake_run = installation.run
+
+    def run(cmd: list[str], **kwargs: Any) -> str:
+        output = fake_run(cmd, **kwargs)
+        if Path(cmd[0]).name == "overtone" and cmd[1] == "install":
+            assert cli.main(cmd[1:]) == 0  # Really sync the integrations, as the new version would.
+        return output
+
+    monkeypatch.setattr(updater, "_run", run)
+    cdn.publish(archive=release_archive())
+    assert perform_upgrade(cfg, paths)["upgraded"] is True
+
+    args = ["serve", "--profile", "full"]
+    assert json.loads(paths.claude_config_file.read_text())["mcpServers"]["overtone"]["args"] == args
+    assert tomllib.loads(paths.codex_config_file.read_text())["mcp_servers"]["overtone"]["args"] == args
+    for skill_dir in (paths.claude_skill_dir, paths.codex_skill_dir):
+        assert "submit_task" in (skill_dir / "SKILL.md").read_text()
 
 
 def test_bad_download_changes_nothing(
