@@ -6,6 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { pathLinks } from "./pathLinks";
 import { captureOutput, plainText, type ShellOutput } from "./shellWriteback";
+import { ALT_SCREEN_RESTORE, bounceCols, isBrokenReplay } from "./terminalReplay";
 import { parseArtifactId } from "./Markdown";
 import { resolvedTheme, subscribeTheme } from "./theme";
 import { Terminal, type ILinkProvider, type ILink, type ITheme } from "@xterm/xterm";
@@ -76,6 +77,8 @@ type Connection = "connecting" | "open" | "reconnecting" | "exited" | "gone";
 
 const PING_MS = 30_000;
 const RESIZE_DEBOUNCE_MS = 80;
+/** Without a gap the two SIGWINCHs of a resize bounce can merge, and the TUI sees an unchanged size. */
+const RESIZE_BOUNCE_MS = 50;
 const MAX_BACKOFF_MS = 15_000;
 const IS_MAC = /Mac|iP(hone|ad|od)/.test(navigator.platform);
 const FONT =
@@ -343,6 +346,11 @@ export function TerminalPane({
     let exited = false;
     let received = false;
     let replaying = false;
+    let bounceTimer: number | undefined;
+    /** A replay ended while the pane was hidden; the TUI is asked to redraw once it is shown. */
+    let redrawPending = false;
+    /** A broken replay that was not shown, kept in case the session turns out to have exited. */
+    let skipped: Uint8Array<ArrayBuffer> | null = null;
 
     const isOpen = () => socket?.readyState === WebSocket.OPEN;
     const sendJson = (message: object) => {
@@ -363,7 +371,8 @@ export function TerminalPane({
       if (!(replaying && QUERY_REPLY.test(data))) send(data);
     });
     term.onBinary((data) => sendBytes(Uint8Array.from(data, (c) => c.charCodeAt(0))));
-    term.onResize(({ cols, rows }) => sendJson({ type: "resize", cols, rows }));
+    const sendSize = (cols = term.cols) => sendJson({ type: "resize", cols, rows: term.rows });
+    term.onResize(() => sendSize());
 
     // Replays past 128 KiB (or RIS on reconnect) drop the TUI's initial DECSET 2004, which would make
     // xterm.js turn pasted newlines into bare CRs that submit the prompt mid-paste. Always wrap multiline
@@ -380,9 +389,33 @@ export function TerminalPane({
     };
     el.addEventListener("paste", onPaste, true);
 
+    const isVisible = () => el.clientWidth > 0 && el.clientHeight > 0;
+    const hasExited = () => exited || latest.current.session.status === "exited";
+
+    const endBounce = () => {
+      if (bounceTimer === undefined) return;
+      window.clearTimeout(bounceTimer);
+      bounceTimer = undefined;
+      sendSize();
+    };
+    /** Makes a full-screen TUI repaint after a replay by changing the PTY's width for a moment. */
+    const requestRedraw = () => {
+      redrawPending = false;
+      if (!isOpen() || hasExited() || term.buffer.active.type !== "alternate") return;
+      if (!isVisible()) {
+        redrawPending = true;
+        return;
+      }
+      window.clearTimeout(bounceTimer);
+      sendSize(bounceCols(term.cols));
+      bounceTimer = window.setTimeout(endBounce, RESIZE_BOUNCE_MS);
+    };
+
     const refit = () => {
       // A hidden pane has no size; fitting it would shrink the PTY.
-      if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit();
+      if (!isVisible()) return;
+      fit.fit();
+      if (redrawPending) requestRedraw();
     };
 
     const connect = () => {
@@ -390,12 +423,14 @@ export function TerminalPane({
       ws.binaryType = "arraybuffer";
       socket = ws;
       let firstFrame = true;
+      redrawPending = false;
+      skipped = null;
       ws.onopen = () => {
         attempts = 0;
         setConnection("open");
         setProblem("");
         refit();
-        sendJson({ type: "resize", cols: term.cols, rows: term.rows });
+        sendSize();
       };
       ws.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
         if (typeof event.data !== "string") {
@@ -406,7 +441,18 @@ export function TerminalPane({
           firstFrame = false;
           received = true;
           fresh.delete(id);
-          term.write(new Uint8Array(event.data), replay ? () => (replaying = false) : undefined);
+          const data = new Uint8Array(event.data);
+          skipped = null;
+          if (!replay) {
+            term.write(data);
+            return;
+          }
+          const broken = isBrokenReplay(latest.current.session.preset, hasExited(), data);
+          if (broken) skipped = data;
+          term.write(broken ? ALT_SCREEN_RESTORE : data, () => {
+            replaying = false;
+            if (!disposed && socket === ws) requestRedraw();
+          });
           return;
         }
         let message: TerminalMessage;
@@ -417,6 +463,12 @@ export function TerminalPane({
         }
         if (message.type === "exit") {
           exited = true;
+          // The status was outdated when the history arrived: nothing will redraw, so show the last output.
+          if (skipped) {
+            term.write("\x1bc");
+            term.write(skipped);
+            skipped = null;
+          }
           // Ignore a second Ctrl+D sent while quitting a CLI.
           closeAfter.current = performance.now() + 350;
           setExitCode(message.exit_code);
@@ -495,6 +547,7 @@ export function TerminalPane({
       window.clearTimeout(retry);
       window.clearTimeout(resizeTimer);
       window.clearInterval(ping);
+      endBounce();
       el.removeEventListener("paste", onPaste, true);
       observer.disconnect();
       latest.current.onHandle(id, null);

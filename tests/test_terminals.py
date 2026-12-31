@@ -102,6 +102,102 @@ async def test_history_is_a_bounded_ring(dispatcher: AgentDispatcher) -> None:
     assert session.history[0] & 0xC0 != 0x80
 
 
+def test_private_modes_are_tracked() -> None:
+    modes = terminals_mod.PrivateModes()
+    modes.feed(b"\x1b[?1049h\x1b[?25l\x1b[?1002;1006h text \x1b[?2004h\x1b[?1004h\x1b[?1004l\x1b[?2026$p\x1b[4h")
+    assert modes.alt_screen
+    assert modes.restore_sequence() == b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h"
+    modes.feed(b"\x1b[?1049l\x1b[?1002l")
+    assert not modes.alt_screen
+    assert modes.restore_sequence() == b"\x1b[?1006h\x1b[?2004h"
+    modes.feed(b"\x1bc")  # RIS
+    assert modes.restore_sequence() == b""
+
+    for mode in (47, 1047, 1049, 1000, 1002, 1003, 1004, 1006, 2004):
+        modes.feed(b"\x1b[?%dh" % mode)
+        assert modes.restore_sequence() == b"\x1b[?%dh" % mode
+        assert modes.alt_screen == (mode in (47, 1047, 1049))
+        modes.feed(b"\x1b[?%dl" % mode)
+        assert modes.restore_sequence() == b""
+
+
+def test_private_modes_split_across_chunks() -> None:
+    enable, disable = b"a\x1b[?1049;2004hb", b"a\x1b[?1049;2004lb"
+    for cut in range(len(enable) + 1):
+        modes = terminals_mod.PrivateModes()
+        modes.feed(enable[:cut])
+        modes.feed(enable[cut:])
+        assert modes.restore_sequence() == b"\x1b[?1049h\x1b[?2004h", cut
+        modes.feed(disable[:cut])
+        modes.feed(disable[cut:])
+        assert modes.restore_sequence() == b"", cut
+    for byte in enable:
+        modes.feed(bytes([byte]))
+    assert modes.alt_screen
+
+
+async def start_script(dispatcher: AgentDispatcher, tmp_path: Path, script: str) -> terminals_mod.TerminalSession:
+    """Runs `script` without echoing it, so that the history holds nothing but its output."""
+    path = tmp_path / "script.sh"
+    path.write_text(script, encoding="utf-8")
+    session = dispatcher.terminals.create("shell", str(tmp_path))
+    session.write(b"exec sh ./script.sh\n")
+    return session
+
+
+async def test_truncated_alt_screen_history_restores_modes_only(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
+    session = await start_script(
+        dispatcher,
+        tmp_path,
+        r"""
+        printf '\033[?1049h\033[?2004h\033[?1003h\033[?1006hframe'; read _
+        yes diff | head -c 200000; printf last; touch drawn; read _
+        printf 'final words'; exit 0
+        """,
+    )
+    await wait_until(lambda: b"frame" in session.history)
+    assert b"\x1b[?1049h" in session.history  # Nothing was cut yet, so the replay is complete.
+    session.write(b"\n")
+    restore = b"\x1b[?1049h\x1b[?2004h\x1b[?1003h\x1b[?1006h"
+    await wait_until(lambda: (tmp_path / "drawn").exists() and session.history == restore)
+    history, sub = session.attach()
+    assert history == restore
+    session.detach(sub)
+
+    # Nobody redraws the screen of an exited session, so its last output is replayed.
+    session.write(b"\n")
+    await asyncio.wait_for(session.exited.wait(), 8)
+    history, _ = session.attach()
+    assert history.endswith(b"final words")
+    assert b"diff" in history
+    assert 100_000 < len(history) <= terminals_mod.HISTORY_LIMIT_BYTES
+
+
+async def test_truncated_normal_history_restores_modes_within_the_limit(
+    dispatcher: AgentDispatcher, tmp_path: Path
+) -> None:
+    session = await start_script(
+        dispatcher,
+        tmp_path,
+        r"""
+        printf '\033[?2004h\033[?1049h\033[?1049l'
+        yes あ | tr -d '\n' | head -c 200001; printf tail; read _
+        """,
+    )
+    restore = b"\x1b[?2004h"
+    limit = terminals_mod.HISTORY_LIMIT_BYTES
+    await wait_until(lambda: session.history.endswith(b"tail"))
+    # Each echoed byte shifts the cut by one, across every position within a three-byte character.
+    for end in (b"tail", b"tailx", b"tailxx"):
+        await wait_until(lambda: session.history.endswith(end))
+        history = session.history
+        assert history.startswith(restore)
+        assert limit - 3 < len(history) <= limit
+        assert history[len(restore)] & 0xC0 != 0x80
+        history.decode()
+        session.write(b"x")
+
+
 async def test_close_and_stop_kill_background_jobs(dispatcher: AgentDispatcher, tmp_path: Path) -> None:
     async def start_job(name: str) -> tuple[terminals_mod.TerminalSession, int]:
         pid_file = tmp_path / name

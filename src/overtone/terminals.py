@@ -787,6 +787,52 @@ class Subscriber:
         return True
 
 
+def _history_start(data: bytes | bytearray, limit: int) -> int:
+    """Where to cut `data` to keep at most its last `limit` bytes without starting inside a UTF-8 character."""
+    start = max(0, len(data) - limit)
+    while 0 < start < len(data) and data[start] & 0xC0 == 0x80:
+        start += 1
+    return start
+
+
+class PrivateModes:
+    """The DEC private modes that a client needs restored when the output that set them is no longer replayed."""
+
+    ALT_SCREEN = frozenset({47, 1047, 1049})
+    TRACKED = ALT_SCREEN | {1000, 1002, 1003, 1004, 1006, 2004}  # Mouse, focus events and bracketed paste.
+    # DECSET/DECRST, or RIS, which resets every mode.
+    _SEQUENCE = re.compile(rb"\x1b(?:\[\?([0-9;]{1,64})([hl])|c)")
+    _INCOMPLETE = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,64})?)?\Z")
+
+    def __init__(self) -> None:
+        self._enabled: dict[int, None] = {}  # In the order they were set: the last mouse mode wins.
+        self._pending = b""
+
+    @property
+    def alt_screen(self) -> bool:
+        return not self.ALT_SCREEN.isdisjoint(self._enabled)
+
+    def feed(self, chunk: bytes) -> None:
+        data = self._pending + chunk
+        for match in self._SEQUENCE.finditer(data):
+            if match[1] is None:
+                self._enabled.clear()
+                continue
+            for mode in (int(param) for param in match[1].split(b";") if param):
+                if mode not in self.TRACKED:
+                    continue
+                # Any of the alt-screen modes leaves the alt screen, whichever one entered it.
+                for old in self.ALT_SCREEN if mode in self.ALT_SCREEN else (mode,):
+                    self._enabled.pop(old, None)
+                if match[2] == b"h":
+                    self._enabled[mode] = None
+        incomplete = self._INCOMPLETE.search(data)
+        self._pending = incomplete[0] if incomplete else b""
+
+    def restore_sequence(self) -> bytes:
+        return b"".join(b"\x1b[?%dh" % mode for mode in self._enabled)
+
+
 class TerminalSession:
     def __init__(self, terminal_id: str, preset: str, cwd: str, title: str, pid: int, fd: int, cols: int, rows: int):
         self.terminal_id = terminal_id
@@ -806,6 +852,8 @@ class TerminalSession:
         self.exited = asyncio.Event()
         self._fd: int | None = fd
         self._history = bytearray()
+        self._history_truncated = False
+        self._modes = PrivateModes()
         self._input = bytearray()
         self._subscribers: set[Subscriber] = set()
         self._loop = asyncio.get_running_loop()
@@ -845,7 +893,14 @@ class TerminalSession:
 
     @property
     def history(self) -> bytes:
-        return bytes(self._history)
+        """What a client replays to catch up: at most HISTORY_LIMIT_BYTES."""
+        if not self._history_truncated or self.exited.is_set():
+            return bytes(self._history)
+        restore = self._modes.restore_sequence()
+        if self._modes.alt_screen:
+            # The rest are updates to a frame that is gone. The client makes the TUI redraw instead.
+            return restore
+        return restore + self._history[_history_start(self._history, HISTORY_LIMIT_BYTES - len(restore)) :]
 
     def attach(self) -> tuple[bytes, Subscriber]:
         """Atomically (w.r.t. the event loop) snapshot history and subscribe to subsequent output."""
@@ -874,12 +929,10 @@ class TerminalSession:
 
         self.last_output_at = utc_now_iso()
         self._history.extend(chunk)
-        excess = len(self._history) - HISTORY_LIMIT_BYTES
-        if excess > 0:
-            # Do not start the replay in the middle of a UTF-8 character.
-            while excess < len(self._history) and self._history[excess] & 0xC0 == 0x80:
-                excess += 1
-            del self._history[:excess]
+        self._modes.feed(chunk)
+        if start := _history_start(self._history, HISTORY_LIMIT_BYTES):
+            del self._history[:start]
+            self._history_truncated = True
 
         for sub in list(self._subscribers):
             if not sub.put_output(chunk):
