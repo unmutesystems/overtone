@@ -4,8 +4,9 @@ description: >-
   Delegate software engineering work (implementation, review, investigation, design,
   testing) to Claude, Codex, and Gemini subagents through the overtone MCP server,
   and publish Overtone Artifacts (Markdown, HTML, or SVG pages shown in the Overtone
-  GUI) to collect the user's feedback. Use when a request should be delegated, run in
-  parallel, or reviewed by another model, when the user should look at or approve
+  GUI) to collect the user's feedback. Delegate by default: use for any implementation,
+  bug fix, test writing, investigation, or review beyond a trivial few-line edit, for
+  parallel work or a second model's review, when the user should look at or approve
   something on a page, and when an "Artifact response received" message appears.
 ---
 
@@ -17,9 +18,13 @@ The `overtone` MCP server dispatches tasks to subagents on the user's own subscr
 
 ## Delegation: three tiers
 
-- **Do it yourself**: questions, quick checks to locate something, and clear, low-risk fixes in one or two files.
-- **Lightweight delegation (`use_worktree=false`)**: code or PR reviews and investigation or design across several files (`read_only=true`), or a single low-risk implementation with no parallel work or uncommitted changes to collide with.
+**Delegate by default.** You are the orchestrator: hand implementation, bug fixes, test writing, investigation, and review to subagents. This puts each provider's subscription to use and preserves your own context and quota.
+
+- **Do it yourself (the exception)**: only questions, status checks, and quick checks to locate something that change no code, and trivial edits of a few lines with no logic change and no new tests (typo, wording, one config value, removing a label).
+- **Lightweight delegation (`use_worktree=false`, the default)**: any logic change, feature, bug fix, or test writing, even in one or two files, and even after you have found the cause if the edit exceeds the limit above. Also code or PR reviews and investigation or design (`read_only=true`).
 - **Isolated delegation (`use_worktree=true`)**: parallel tasks, changes across modules, high-risk changes, or uncommitted work that must be protected. The task runs in its own Git worktree and is integrated after review.
+
+**When in doubt, do not edit it yourself**: delegate with `use_worktree=false`, or `true` if an isolation condition applies.
 
 ## Choosing a model
 
@@ -27,8 +32,9 @@ The catalog and each model's `role` are the user's settings and can change at an
 
 1. A model the user named explicitly takes precedence.
 2. Otherwise pick from `available_models` the one whose `role` best fits the task, and pass its official model ID.
-3. If the user's model cannot run, explain why and ask; do not substitute it silently.
-4. If `submit_task` fails with `MODEL_DISABLED:` or `AUTH_REJECTED:`, nothing was registered: choose another model from the listed `Available models: ...` (ask first if the user had named the model).
+3. Use the subscriptions of multiple providers (Claude, Codex, and so on) in a balanced way: route implementation, frontend UI, review, and second opinions by `role`, spread work when several fit equally well, and prefer a different provider for review than for implementation.
+4. If the user's model cannot run, explain why and ask; do not substitute it silently.
+5. If `submit_task` fails with `MODEL_DISABLED:` or `AUTH_REJECTED:`, nothing was registered: choose another model from the listed `Available models: ...` (ask first if the user had named the model).
 
 Use `list_models(refresh=true)` right after the user signs in again. Only the user changes a model's ON/OFF state or `role`.
 

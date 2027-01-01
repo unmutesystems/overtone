@@ -5,9 +5,9 @@ description: >-
   requests into direct, lightweight (use_worktree=false), or isolated worktree
   (use_worktree=true) execution via the overtone MCP server (Claude, Codex, and
   Gemini subagents), monitoring progress, verifying
-  deliverables, and safely integrating changes. Use this skill whenever a coding,
-  debugging, refactoring, architecture design, or review request should be delegated
-  to subagents instead of implemented directly, when a subagent needs external MCP
+  deliverables, and safely integrating changes. Delegate by default: use this skill
+  for any coding, bug fix, test writing, refactoring, investigation, architecture
+  design, or review request beyond a trivial few-line edit, when a subagent needs external MCP
   research (allow_mcp=true), or when publishing an Artifact (publish_artifact /
   get_artifact) to explain something or collect the user's verification.
 ---
@@ -16,10 +16,12 @@ description: >-
 
 このスキルは、メインオーケストレータ（Neon）がローカル MCP サーバー `overtone` でマルチモデル開発を進める実行手順を定義する（3段階の委譲判定基準・モデル選定の原則・課金/リリース禁止事項は常時ロードの `overtone.md` を参照）。
 
+**原則委譲（Delegate by default）**: Neon はオーケストレーターに徹し、実装・バグ修正・テスト作成・調査・レビューは委譲する（各プロバイダのサブスク枠を活かし、親のコンテキストとクォータを温存する）。直接対応は、コード変更を伴わない質問・状態確認・対象特定の軽い確認と、ロジック変更やテスト追加のない数行以内の自明な修正だけ。それを超えるなら1〜2ファイルでも軽量委譲（`use_worktree=false`）を既定とし、迷ったら直接編集せず委譲する。
+
 ## Step 1: 状況確認と委譲モード確定
 
 1. 対象ディレクトリのルートパス（Git リポジトリなら `git rev-parse --show-toplevel`）と未コミット状態を確認する。
-2. 影響範囲を把握し、`overtone.md` の3段階基準でモードを決める（`read_only=true` は自動で worktree なし）。
+2. 委譲先が対象を絞れる程度に影響範囲を確認し（詳しい調査や実装は委譲先に任せる）、`overtone.md` の3段階基準でモードを決める（`read_only=true` は自動で worktree なし）。
 3. `list_models()` を呼び、`available_models`（ON・CLI 導入済み・認証済み・プラン対象のモデル）の中から、各モデルの `role` で選ぶ。`role` は `config.yaml` の値に GUI の編集を反映した現在の振り分け方針で、これ以外の固定の役割表はない。各モデルの `enabled` / `available` / `auth_status.reason` で使えない理由が分かる。認証確認は短時間キャッシュされるため、ユーザーが再ログインした直後は `list_models(refresh=true)` を使う。
 
 ## Step 2: タスク分解とモデル運用補足
@@ -27,6 +29,7 @@ description: >-
 - 独立した作業単位は並列実行できるよう複数タスクに分解する（同一リポジトリへ同時書き込みする並列タスクは必ず `use_worktree=true`）。
 - 順序依存がある作業（設計 → 実装 → レビュー等）は、先行タスクの完了を `overtone wait` で待ち、成果物を確認してから次を登録する。
 - モデル運用の補足（役割分担は `list_models()` の `role` に従う）:
+  - `role` に合わせて複数プロバイダ（Claude / Codex など）のサブスク枠を偏りなく使う。レビューやセカンドオピニオンは、可能なら実装とは別のプロバイダに任せる。
   - ユーザーが無効化済みモデルや有料 API モデルを指定した場合は、課金ポリシーを確認してユーザーへ案内し、明示許可なく切り替えない。
   - `submit_task` が `MODEL_DISABLED:` / `AUTH_REJECTED:` で即時失敗した場合、タスクは登録されていない。エラー末尾の `Available models: ...` から `role` の近いモデルを選んで登録し直す。ユーザーがモデルを明示指定していた場合は、替えずに理由を伝えて確認する。
   - モデルの ON/OFF と `role` はユーザーが GUI の Usage タブで変更する（daemon 再起動不要）。エージェントは勝手に変更しない。

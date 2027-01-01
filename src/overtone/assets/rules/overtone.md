@@ -7,7 +7,7 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 （サブエージェントとして起動された場合＝タスク仕様に「orchestrated by Overtone」とある場合、このルールは適用されない。委譲せず自分で作業する。）
 
-ローカル MCP `overtone` で専門エージェントを統括する。詳細手順・エラー対処・HTML Artifact API は `overtone` スキルを参照。
+**原則委譲（Delegate by default）**: 親はオーケストレーターに徹し、実装・バグ修正・テスト作成・調査・レビューは原則としてローカル MCP `overtone`（`submit_task`）へ委譲する。各プロバイダのサブスク枠を活かし、親のコンテキストとクォータを温存するためである。詳細手順・エラー対処・HTML Artifact API は `overtone` スキルを参照。
 
 - **組み込み機能との使い分け**:
   - 他モデルのサブエージェントへの委譲は、組み込みの `invoke_subagent` ではなく `overtone` MCP（`submit_task`）を使う。
@@ -15,9 +15,12 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 ## 1. 3段階の委譲判定
 
-- **直接対応**: 質問・対象特定のための軽い確認・1〜2ファイルの明確な小修正（低リスク）は委譲せず完了。
-- **軽量委譲（`use_worktree=false`）**: PR/コードレビュー・複数ファイルにまたがる調査や設計（`read_only=true`）、または単発・低リスク実装（並列・未コミット競合なし）。
+- **直接対応（例外。次の2つに限る）**:
+  - コード変更を伴わない質問・状態確認・対象特定のための軽い確認。
+  - ロジック変更もテスト追加も伴わない、数行以内の自明な修正（タイポ・文言・設定値1行・ラベル削除など）。
+- **軽量委譲（`use_worktree=false`、既定）**: 1〜2ファイルでも、ロジック変更・機能追加・バグ修正・テスト作成を伴えば自分で書かず委譲する。原因を特定した後でも、編集が直接対応の範囲を超えるなら同じ。PR/コードレビューや調査・設計（`read_only=true`）もここ。
 - **隔離委譲（`use_worktree=true`）**: 並列実行（複数 PR や独立タスク）・複数モジュール改修・高リスク修正・未コミット保護時。専用 worktree で実行しレビュー後統合。
+- **迷ったら直接編集せず、軽量委譲（`use_worktree=false`）を選ぶ**（隔離委譲の条件に当たる場合は隔離委譲）。
 
 ## 2. モデル選定
 
@@ -25,6 +28,7 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 - **ユーザー明示指定を最優先**。
 - 指定がなければ `available_models` の中から、各モデルの `role` がタスクに最も合うものを選び、正式なモデル ID を渡す。合うものが使えなければ `role` の近い利用可能モデルにする。
+- 複数プロバイダ（Claude / Codex など）のサブスク枠を偏りなく活かす。実装・フロント UI・レビュー・セカンドオピニオンなどは `role` が合うプロバイダへ振り分け、同程度に合う候補が複数あれば偏りを避ける。レビューやセカンドオピニオンは、可能なら実装とは別のプロバイダに任せる。
 - ユーザー指定モデルが使えない場合は、勝手に替えず確認する。
 
 ## 3. クイックリファレンス（`overtone` MCP）
