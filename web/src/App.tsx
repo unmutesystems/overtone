@@ -1,3 +1,4 @@
+import { MobileDrawer, useMobileChrome } from "./components/MobileNavigation";
 import { ReleaseNotesModal, useReleaseNotes, versionLabel } from "./components/ReleaseNotesModal";
 import { useTheme } from "./components/theme";
 import { useLoadError, ToastProvider, useStatusToast, useToast } from "./components/toast";
@@ -552,6 +553,15 @@ function Dashboard() {
   const { readyCount, errorCount } = terminals;
   const { waitingQueue, arrivals } = useWaitingQueue(terminals, notifications.notifyEvent, selectTerminal);
   const next = waitingQueue[0];
+  const [drawer, setDrawer] = useState<"projects" | "artifacts" | null>(null);
+  const [projectHost, setProjectHost] = useState<HTMLDivElement | null>(null);
+  const mobile = useMobileChrome(route, terminals.viewedId, !!drawer);
+  useLayoutEffect(() => setDrawer(null), [route, mobile]);
+  const closeDrawer = () => setDrawer(null);
+  function openProjects() {
+    setTerminalsOpened(true);
+    setDrawer("projects");
+  }
   useStatusToast(!busy && terminals.error && `Could not load terminals: ${terminals.error}`);
 
   const [modelRevision, setModelRevision] = useState(0);
@@ -657,24 +667,65 @@ function Dashboard() {
   const openAgent = useCallback((id: string) => go({ agent: id }), [go]);
   const closeAgent = useCallback(() => go({ agent: null }), [go]);
 
+  const versionButton = version && (
+    <button type="button" className="brand-version mono" aria-haspopup="dialog"
+      aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
+      title="Release notes & updates" onClick={() => { closeDrawer(); releases.show(); }}>
+      {versionLabel(version)}{available && <i aria-hidden="true" />}
+    </button>
+  );
+
+  const concurrency = overview && (
+    <ConcurrencyMeter agents={overview.agents} onSaved={(result) => {
+      // Ignore overview requests started before the change.
+      authRequest.current++;
+      setOverview(prev => prev && { ...prev, agents: { ...prev.agents, ...result } });
+    }} />
+  );
+
+  const preferences = (
+    <>
+      <button type="button" className="btn btn-ghost icon-btn"
+        title={theme.title} aria-label={theme.title} onClick={theme.cycle}>
+        <Icon name={theme.mode} />
+      </button>
+      {notifications.supported && (
+        <button
+          type="button"
+          className="btn btn-ghost icon-btn"
+          aria-label={notifications.blocked ? "Notifications (blocked)" : "Notifications"}
+          aria-pressed={notifications.enabled}
+          title={
+            notifications.blocked
+              ? "Notifications are blocked in Chrome site settings"
+              : "Notify me when terminals or artifacts need attention"
+          }
+          onClick={notifications.toggle}
+        >
+          <Icon name={notifications.blocked ? "blocked" : "bell"} />
+        </button>
+      )}
+    </>
+  );
+
   return (
     <ActionsProvider onDone={refreshAll}>
       <header className="topbar">
+        {mobile && (
+          <button type="button" className="btn btn-ghost icon-btn" aria-label="Switch project"
+            aria-haspopup="dialog" aria-expanded={drawer === "projects"} onClick={openProjects}>
+            <Icon name="menu" />
+          </button>
+        )}
         <div className="brand-lockup">
           <a className="brand" href="#/terminals">
             <img src="/icon.svg?v=3" alt="" width="22" height="22" />
             Overtone
           </a>
-          {version && (
-            <button type="button" className="brand-version mono" aria-haspopup="dialog"
-              aria-label={`Overtone ${versionLabel(version)} release notes${available ? ", update available" : ""}`}
-              title="Release notes & updates" onClick={releases.show}>
-              {versionLabel(version)}{available && <i aria-hidden="true" />}
-            </button>
-          )}
+          {!mobile && versionButton}
         </div>
         <nav aria-label="Views">
-          {VIEWS.map((v) => (
+          {VIEWS.filter(v => !mobile || v.id !== "orchestration").map((v) => (
             <a
               key={v.id}
               href={hashFor({ view: v.id, agent: null, artifact: null, terminal: null })}
@@ -703,45 +754,30 @@ function Dashboard() {
               Next ({waitingQueue.length})
             </button>
           )}
-          {overview && (
-            <ConcurrencyMeter agents={overview.agents} onSaved={(result) => {
-              // Ignore overview requests started before the change.
-              authRequest.current++;
-              setOverview(prev => prev && { ...prev, agents: { ...prev.agents, ...result } });
-            }} />
-          )}
+          {!mobile && concurrency}
           <span className={`stream stream-${stream}`} role="status" title="/api/stream/events">
             <i />
             {stream === "live" ? "Live" : stream === "connecting" ? "Connecting…" : "Reconnecting…"}
           </span>
-          <button type="button" className="btn btn-ghost icon-btn"
-            title={theme.title} aria-label={theme.title} onClick={theme.cycle}>
-            <Icon name={theme.mode} />
-          </button>
-          {notifications.supported && (
-            <button
-              type="button"
-              className="btn btn-ghost icon-btn"
-              aria-label={notifications.blocked ? "Notifications (blocked)" : "Notifications"}
-              aria-pressed={notifications.enabled}
-              title={
-                notifications.blocked
-                  ? "Notifications are blocked in Chrome site settings"
-                  : "Notify me when terminals or artifacts need attention"
-              }
-              onClick={notifications.toggle}
-            >
-              <Icon name={notifications.blocked ? "blocked" : "bell"} />
-            </button>
-          )}
+          {!mobile && preferences}
         </span>
       </header>
+      {mobile && drawer === "projects" && (
+        <MobileDrawer title="Switch project" onClose={closeDrawer}>
+          <div className="project-host" ref={setProjectHost} />
+          <footer>{concurrency}{preferences}{versionButton}</footer>
+        </MobileDrawer>
+      )}
       {releases.open && version && <ReleaseNotesModal releases={releases} version={version} />}
       <main>
         {terminalsOpened && (
           <ErrorBoundary>
             <Suspense fallback={terminalsActive && <Empty>Loading…</Empty>}>
               <TerminalsView
+                projectHost={projectHost}
+                narrow={mobile}
+                openProjects={openProjects}
+                closeProjects={closeDrawer}
                 sessions={terminals.sessions}
                 availablePresets={terminals.availablePresets}
                 updateSessions={terminals.updateSessions}
@@ -762,6 +798,10 @@ function Dashboard() {
         {artifactsOpened && (
           <ErrorBoundary>
             <ArtifactsView
+              mobile={mobile}
+              drawerOpen={drawer === "artifacts"}
+              openDrawer={() => setDrawer("artifacts")}
+              closeDrawer={closeDrawer}
               active={artifactsActive}
               terminals={terminals.sessions}
               revision={artifacts.revision}

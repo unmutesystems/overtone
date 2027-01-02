@@ -1,3 +1,4 @@
+import { MobileDrawer } from "./MobileNavigation";
 import { useLoadError, useStatusToast, useToast } from "./toast";
 import { UNCATEGORIZED, useOrder } from "./useOrder";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -608,6 +609,7 @@ export function ArtifactDetail({ active, id, terminals, revision, onChanged, onA
 }
 
 export function ArtifactsView({
+  mobile, drawerOpen, openDrawer, closeDrawer,
   active,
   terminals,
   revision,
@@ -621,6 +623,10 @@ export function ArtifactsView({
   hrefFor,
   clearDeleted,
 }: {
+  mobile: boolean;
+  drawerOpen: boolean;
+  openDrawer: () => void;
+  closeDrawer: () => void;
   active: boolean;
   revision: number;
   reload: () => void;
@@ -634,7 +640,8 @@ export function ArtifactsView({
   clearDeleted: (id: string, nextId: string | null) => void;
   hrefFor: (id: string) => string;
 }) {
-  const sidebar = useSidebar("artifacts");
+  const desktopSidebar = useSidebar("artifacts");
+  const sidebar = mobile ? { collapsed: !drawerOpen, toggle: openDrawer } : desktopSidebar;
   const [lastSelected, setLastSelected] = useState<string | null>(null);
   const current = selected ?? (items === null || items.some(a => a.artifact_id === lastSelected) ? lastSelected : null);
   if (current !== lastSelected) setLastSelected(current);
@@ -668,7 +675,7 @@ export function ArtifactsView({
     const drag = name ? bind(name, a.artifact_id) : undefined;
     return (
       <li key={a.artifact_id} {...drag?.zone} {...drag?.source}>
-        <a draggable={false} href={hrefFor(a.artifact_id)} aria-current={a.artifact_id === current ? "page" : undefined}>
+        <a onClick={mobile ? closeDrawer : undefined} draggable={false} href={hrefFor(a.artifact_id)} aria-current={a.artifact_id === current ? "page" : undefined}>
           <span>
             {!a.archived_at && seenIds && !seenIds.has(a.artifact_id) && (
               <span className="artifact-unread-dot" role="img" aria-label="Unread" title="Unread" />
@@ -685,45 +692,51 @@ export function ArtifactsView({
     );
   }
 
+  const list = (
+    <ul className="artifact-list" aria-label="Artifacts">
+      {groups.map(({ name, projectLabel, rows, collapsed, toggle }) => {
+        const unread = seenIds ? rows.filter(a => !seenIds.has(a.artifact_id)).length : 0;
+        const group = bind(null, name);
+        return (
+          <li key={name} {...group.zone}>
+            <button type="button" className="project-heading" {...group.source}
+              aria-expanded={!collapsed} onClick={toggle}>
+              <span className="project-grip" aria-hidden="true" />
+              <span className="project-name" title={projectLabel}>{projectLabel}</span>
+              {unread > 0 && <span className="nav-badge nav-badge-new" title={`${unread} unread`}>{unread}</span>}
+              <span className="project-count">{rows.length}</span>
+            </button>
+            {!collapsed && (
+              <ul className="project-rows">
+                {rows.map(a => renderArtifact(a, name))}
+              </ul>
+            )}
+          </li>
+        );
+      })}
+      {archived.length > 0 && (
+        <li className="artifact-archive">
+          <button type="button" className="project-heading" aria-expanded={archiveOpen}
+            onClick={() => setArchiveOpen(open => !open)}>
+            <span className="project-name">Archived ({archived.length})</span>
+          </button>
+          {archiveOpen && (
+            <ul className="project-rows">
+              {archived.map(a => renderArtifact(a))}
+            </ul>
+          )}
+        </li>
+      )}
+      {items && !items.length && <Empty>No artifacts yet.</Empty>}
+    </ul>
+  );
+
   return (
     <div className="view" hidden={!active}>
       <div className="artifacts" data-collapsed={sidebar.collapsed}>
-        <ul className="artifact-list" aria-label="Artifacts">
-          {groups.map(({ name, projectLabel, rows, collapsed, toggle }) => {
-            const unread = seenIds ? rows.filter(a => !seenIds.has(a.artifact_id)).length : 0;
-            const group = bind(null, name);
-            return (
-              <li key={name} {...group.zone}>
-                <button type="button" className="project-heading" {...group.source}
-                  aria-expanded={!collapsed} onClick={toggle}>
-                  <span className="project-grip" aria-hidden="true" />
-                  <span className="project-name" title={projectLabel}>{projectLabel}</span>
-                  {unread > 0 && <span className="nav-badge nav-badge-new" title={`${unread} unread`}>{unread}</span>}
-                  <span className="project-count">{rows.length}</span>
-                </button>
-                {!collapsed && (
-                  <ul className="project-rows">
-                    {rows.map(a => renderArtifact(a, name))}
-                  </ul>
-                )}
-              </li>
-            );
-          })}
-          {archived.length > 0 && (
-            <li className="artifact-archive">
-              <button type="button" className="project-heading" aria-expanded={archiveOpen}
-                onClick={() => setArchiveOpen(open => !open)}>
-                <span className="project-name">Archived ({archived.length})</span>
-              </button>
-              {archiveOpen && (
-                <ul className="project-rows">
-                  {archived.map(a => renderArtifact(a))}
-                </ul>
-              )}
-            </li>
-          )}
-          {items && !items.length && <Empty>No artifacts yet.</Empty>}
-        </ul>
+        {mobile ? drawerOpen && (
+          <MobileDrawer title="Artifacts" onClose={closeDrawer}>{list}</MobileDrawer>
+        ) : list}
         <SplitHandle label="artifact list" storageKey="overtone.split.artifacts" defaultWidth={280} min={200} max={520} />
         {current ? (
           <ArtifactDetail

@@ -285,6 +285,7 @@ function ArtifactToggle({ link, narrow, open, toggle }: {
 }
 
 export function TerminalsView({
+  narrow, projectHost, openProjects, closeProjects,
   sessions,
   availablePresets,
   updateSessions,
@@ -299,6 +300,10 @@ export function TerminalsView({
   onSelect,
   onView,
 }: {
+  narrow: boolean;
+  projectHost: HTMLDivElement | null;
+  openProjects: () => void;
+  closeProjects: () => void;
   sessions: TerminalSession[] | null;
   availablePresets?: TerminalsResponse["available_presets"];
   updateSessions: (update: (list: TerminalSession[] | null) => TerminalSession[] | null) => void;
@@ -313,7 +318,7 @@ export function TerminalsView({
   onSelect: (id: string | null) => void;
   onView: (id: string | null) => void;
 }) {
-  const sidebar = useSidebar("terminals");
+  const desktopSidebar = useSidebar("terminals");
   const [preferredPreset, setPreset] = useState<TerminalPreset>(() => {
     const saved = readPreference(PRESET_KEY) as TerminalPreset | null;
     return saved && PRESETS.includes(saved) ? saved : "agy";
@@ -362,12 +367,7 @@ export function TerminalsView({
     setPanel(next);
     savePreference(PANEL_KEY, next);
   }, []);
-  const [narrow, setNarrow] = useState(narrowScreen.matches);
-  useEffect(() => {
-    const update = () => setNarrow(narrowScreen.matches);
-    narrowScreen.addEventListener("change", update);
-    return () => narrowScreen.removeEventListener("change", update);
-  }, []);
+  const sidebar = narrow ? { collapsed: !projectHost, toggle: openProjects } : desktopSidebar;
   const newestArtifacts = useMemo(
     () => (artifacts.items ?? []).filter(a => !a.archived_at)
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)),
@@ -765,6 +765,15 @@ export function TerminalsView({
   const { groups, bind, pin, toggle } = useTerminalOrder(sessions === null ? null : rows);
   const currentRow = rows.find((r) => r.session.terminal_id === current);
 
+  function choose(id: string) {
+    if (narrow) {
+      closeProjects();
+      changePanel("none");
+    }
+    onSelect(id);
+    handles.current.get(id)?.focus();
+  }
+
   function renderRow(row: (typeof rows)[number], scope: string | null, id: string, label: RowLabel, pinButton?: ReactNode) {
     const { session: s, dot, subagents } = row;
     const { source, zone } = bind(scope, id);
@@ -778,10 +787,7 @@ export function TerminalsView({
             className="term-item-main"
             title={`${s.cwd} · pid ${s.pid} · ${s.status}`}
             aria-current={s.terminal_id === current || undefined}
-            onClick={() => {
-              onSelect(s.terminal_id);
-              handles.current.get(s.terminal_id)?.focus();
-            }}
+            onClick={() => choose(s.terminal_id)}
           >
             <span className="term-item-title">
               <BrandLogo name={s.preset} />
@@ -800,6 +806,61 @@ export function TerminalsView({
     );
   }
 
+  const projectList = (
+    <aside className="term-side">
+      <button
+        type="button"
+        className={launching ? "term-item term-add on" : "term-item term-add"}
+        aria-current={launching || undefined}
+        onClick={() => {
+          if (currentSession?.cwd) changeCwd(currentSession.cwd);
+          choose(NEW);
+        }}
+      >
+        + Add new
+      </button>
+      <ul className="term-list">
+        {groups.map(({ name, pinned, rows, collapsed }) => {
+          const projectLabel = name === UNCATEGORIZED ? "Uncategorized" : name;
+          const action = `${pinned ? "Unpin" : "Pin"} project ${projectLabel}`;
+          const pinButton = (
+            <button type="button" className="term-pin" draggable={false} aria-pressed={pinned} aria-label={action}
+              title={action} onClick={() => pin(name, rows)}>
+              <Icon name="pin" />
+            </button>
+          );
+          const labels = rowLabels(rows, projectLabel);
+          if (rows.length === 1) {
+            const label = labels[0];
+            if (narrow && label.title !== projectLabel) label.subtitle = projectLabel;
+            return renderRow(rows[0], null, name, label, pinButton);
+          }
+          const group = bind(null, name);
+          const status = (Object.keys(DOTS) as Dot[]).find(dot => rows.some(row => row.dot === dot))!;
+          return (
+            <li key={name} {...group.zone}>
+              <div className="term-project-heading">
+                <button type="button" className="project-heading" {...group.source}
+                  aria-expanded={!collapsed} onClick={() => toggle(name)}>
+                  {pinned && <span className="project-grip" aria-hidden="true" />}
+                  <span className="project-name" title={projectLabel}>{projectLabel}</span>
+                  {collapsed && <StatusDot dot={status} />}
+                  <span className="project-count">{rows.length}</span>
+                </button>
+                {pinButton}
+              </div>
+              {!collapsed && (
+                <ul className="project-rows">
+                  {rows.map((row, i) => renderRow(row, name, row.session.terminal_id, labels[i]))}
+                </ul>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </aside>
+  );
+
   return (
     <section className="terminals" hidden={!active} aria-label="Terminals">
       <div className="term-split" data-collapsed={sidebar.collapsed} data-artifacts={showPanel && !narrow} data-panel-open={showPanel}
@@ -812,54 +873,7 @@ export function TerminalsView({
           e.preventDefault();
           attach([...e.dataTransfer.files], id);
         }}>
-        <aside className="term-side">
-          <button
-            type="button"
-            className={launching ? "term-item term-add on" : "term-item term-add"}
-            aria-current={launching || undefined}
-            onClick={() => {
-              if (currentSession?.cwd) changeCwd(currentSession.cwd);
-              onSelect(NEW);
-            }}
-          >
-            + Add new
-          </button>
-          <ul className="term-list">
-            {groups.map(({ name, pinned, rows, collapsed }) => {
-              const projectLabel = name === UNCATEGORIZED ? "Uncategorized" : name;
-              const action = `${pinned ? "Unpin" : "Pin"} project ${projectLabel}`;
-              const pinButton = (
-                <button type="button" className="term-pin" draggable={false} aria-pressed={pinned} aria-label={action}
-                  title={action} onClick={() => pin(name, rows)}>
-                  <Icon name="pin" />
-                </button>
-              );
-              const labels = rowLabels(rows, projectLabel);
-              if (rows.length === 1) return renderRow(rows[0], null, name, labels[0], pinButton);
-              const group = bind(null, name);
-              const status = (Object.keys(DOTS) as Dot[]).find(dot => rows.some(row => row.dot === dot))!;
-              return (
-                <li key={name} {...group.zone}>
-                  <div className="term-project-heading">
-                    <button type="button" className="project-heading" {...group.source}
-                      aria-expanded={!collapsed} onClick={() => toggle(name)}>
-                      {pinned && <span className="project-grip" aria-hidden="true" />}
-                      <span className="project-name" title={projectLabel}>{projectLabel}</span>
-                      {collapsed && <StatusDot dot={status} />}
-                      <span className="project-count">{rows.length}</span>
-                    </button>
-                    {pinButton}
-                  </div>
-                  {!collapsed && (
-                    <ul className="project-rows">
-                      {rows.map((row, i) => renderRow(row, name, row.session.terminal_id, labels[i]))}
-                    </ul>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </aside>
+        {narrow ? projectHost && createPortal(projectList, projectHost) : projectList}
         <SplitHandle label="terminal list" storageKey="overtone.split.terminals" defaultWidth={280} min={200} max={480} />
         <div className="term-main" ref={main}>
           {(!currentSession || !currentRow) && (
@@ -1091,11 +1105,11 @@ export function TerminalsView({
         {filesOpen && currentSession && (
           <FileBrowserPane pinned={pinnedFile?.terminalId === current ? pinnedFile : null}
             key={current} terminalId={currentSession.terminal_id}
-            active={active} onClose={() => changePanel("none")} />
+            active={active && !projectHost} onClose={() => changePanel("none")} />
         )}
         {readerOpen && currentSession && (
           <TranscriptPane key={current} terminalId={currentSession.terminal_id}
-            lastOutputAt={currentSession.last_output_at} active={active}
+            lastOutputAt={currentSession.last_output_at} active={active && !projectHost}
             onOpenArtifact={openArtifactInPane} onClose={() => changePanel("none")} />
         )}
         {artifactOpen && (
