@@ -3,6 +3,25 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.4.0] - 2027-01-02
+
+### Terminals Sidebar, Status & Alt-Screen Replay
+
+- Added priority sorting and project-level pinning to the Terminals sidebar: pinned projects stay at the top and support drag-and-drop reordering (restricted to pinned projects and their terminals), while unpinned projects and rows automatically bubble up by status (`error` > `ready` > recent activity).
+- Cleared past subagent error dots (`failed`, `timeout`, `auth_rejected`, `billing_rejected`, `usage_limit_stopped`) once the terminal is viewed or newer working activity (blue) begins, while keeping active `rate_limited`, `stalled`, and non-zero terminal exit errors visible.
+- Fixed full-screen alt-screen TUI (`agy`, `vim`, etc.) display corruption after truncated 128 KiB history replays and reconnects by tracking DEC private modes on the server and restoring alt-screen modes with a resize-bounce repaint on reconnect.
+
+### Reader Sticky Prompts & Usage Quotas
+
+- Added collapsible sticky user prompts to the Markdown **Reader** (`TranscriptPane`): short prompts stick at the top immediately, long prompts scroll normally until compact height remains and then collapse with fade + `Show more` / `Show less` and `You ↑` jump-to-original, pushed out smoothly by the next prompt.
+- Updated `CodexQuotaCollector` to read live Codex rate limits via `codex app-server` (`account/rateLimits/read`, zero LLM calls) with local session JSONL fallback, fixing stale quota readings when running `--ephemeral` subagents.
+- Rendered Usage **Quota Burndown** frames, grids, axes, `Now` line, ideal pace line, and current-value dots immediately from `overview` before `/api/analytics/quota-history` finishes loading to prevent layout shifts.
+
+### Delegation Policy & Opt-In Remote Operations
+
+- Added opt-in `allow_remote: bool = False` to `submit_task` (inherited by follow-ups, rejected with `read_only=True`) across Claude Code, Codex CLI, and Antigravity adapters so approved heavy remote operations (opening PRs, releases, deploys) can be delegated safely while preserving default blocks, force-push guards, and `git remote set-url` blocks.
+- Tightened Overtone rules, skills, and MCP instructions to **delegate by default** and balance work across multiple subscription providers.
+
 ## [1.3.0] - 2026-12-31
 
 ### Claude Code & Codex CLI Full Orchestration Profile
