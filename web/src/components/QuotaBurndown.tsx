@@ -1,4 +1,4 @@
-import type { activeBurndown } from "./quotaWindow";
+import { type activeBurndown, nextWindowLabel } from "./quotaWindow";
 
 const percent = (fraction: number) => `${Math.round(fraction * 100)}%`;
 
@@ -92,7 +92,7 @@ export function BucketBurndown({ chart, title }: { chart: Burndown; title: strin
             <span className={`provider-badge ${status.tone ?? ""}`}>{status.label}</span>
             <span>{status.summary}</span>
           </>
-        ) : <span className="dim">{scheduled ? "Waiting for a quota reading." : "Waiting for next active window"}</span>}
+        ) : <span className="dim">{scheduled ? "Waiting for a quota reading." : nextWindowLabel(kind)}</span>}
       </div>
     </div>
   );

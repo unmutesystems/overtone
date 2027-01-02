@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, formatTime } from "../api";
 import type { CostAnalyticsResponse, OverviewResponse, ProviderId, QuotaBurndownSeries, QuotaHistoryResponse, QuotaUsage } from "../types";
-import { quotaItems } from "./quotaWindow";
+import { quotaBucketText, quotaItems } from "./quotaWindow";
 import { BucketBurndown } from "./QuotaBurndown";
 import { BrandLogo } from "./BrandLogo";
 import { Empty, errorText, Panel, ResetTime, toText, useThrottled } from "./shared";
@@ -154,9 +154,8 @@ function QuotaGroups({ usage, now, series }: {
   return (
     <div className="quota">
       {items.map(({ group, b, chart }) => {
-        const fraction = b.remaining_fraction;
-        const known = typeof fraction === "number" && Number.isFinite(fraction);
-        const pct = known ? Math.min(100, Math.max(0, fraction * 100)) : 0;
+        const { pct, remainingLabel, resetLabel } = quotaBucketText(b, now);
+        const known = pct !== null;
         const level = !known ? "none" : pct <= 10 ? "critical" : pct <= 25 ? "warning" : "good";
         return (
           <div className="quota-item" key={JSON.stringify([group.name, b.id])}>
@@ -171,11 +170,11 @@ function QuotaGroups({ usage, now, series }: {
                 aria-valuemax={known ? 100 : undefined}
                 aria-label={known ? `${group.name} ${b.name}` : undefined}
               >
-                <i style={{ width: `${pct}%` }} />
+                <i style={{ width: `${pct ?? 0}%` }} />
               </span>
-              <span className="quota-pct">{known ? `${pct.toFixed(0)}% left` : "N/A"}</span>
+              <span className="quota-pct">{remainingLabel}</span>
               <span className="quota-reset">
-                {b.reset_time ? <ResetTime iso={b.reset_time} /> : <span className="dim">No scheduled reset</span>}
+                {resetLabel ? <span className="dim">{resetLabel}</span> : <ResetTime iso={b.reset_time} />}
               </span>
             </div>
             {chart && <BucketBurndown chart={chart} title={b.name || group.name || b.id} />}

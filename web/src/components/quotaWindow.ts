@@ -47,6 +47,23 @@ function windowBounds(bucket: QuotaBucket, now: number) {
   return { kind, scheduled: true, start, reset } as const;
 }
 
+export function nextWindowLabel(kind: string) {
+  return `Next ${kind} starts on use`;
+}
+
+export function quotaBucketText(bucket: QuotaBucket, now: number) {
+  const bounds = windowBounds(bucket, now);
+  const waiting = bounds?.scheduled === false;
+  const fraction = bucket.remaining_fraction;
+  const pct = fraction !== null && Number.isFinite(fraction)
+    ? Math.min(100, Math.max(0, fraction * 100)) : null;
+  return {
+    pct,
+    remainingLabel: pct !== null ? `${pct.toFixed(0)}% left` : waiting ? "Reset" : "N/A",
+    resetLabel: waiting ? nextWindowLabel(bounds.kind) : bucket.reset_time ? null : "No scheduled reset",
+  };
+}
+
 export function activeBurndown(
   bucket: QuotaBucket, now: number, history?: QuotaBurndownSeries, hasActiveWindow = false,
 ) {

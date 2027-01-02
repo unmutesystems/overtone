@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeBurndown, classifyQuotaWindow, compareQuotaItems, quotaItems } from "./src/components/quotaWindow.ts";
+import { activeBurndown, classifyQuotaWindow, compareQuotaItems, quotaBucketText, quotaItems } from "./src/components/quotaWindow.ts";
 
 const start = Date.parse("2027-01-02T00:00:00Z");
 const hour = 3600000;
@@ -81,6 +81,35 @@ test("start is inclusive, reset is exclusive, and invalid windows are omitted", 
   }
   assert.equal(activeBurndown({ ...bucket, reset_time: null }, now), null);
   assert.equal(activeBurndown({ ...bucket, window: "other" }, now), null);
+});
+
+test("Claude reset windows show when the next window starts without assuming a reading", () => {
+  const waiting = { ...bucket, reset_time: null, remaining_fraction: null };
+  assert.deepEqual(quotaBucketText(waiting, now), {
+    pct: null, remainingLabel: "Reset", resetLabel: "Next 5h starts on use",
+  });
+  for (const reset_time of [null, iso(2)]) {
+    assert.deepEqual(quotaBucketText({ ...waiting, window: "weekly", reset_time }, now), {
+      pct: null, remainingLabel: "Reset", resetLabel: "Next 7d starts on use",
+    });
+  }
+});
+
+test("a full Antigravity 3p bucket keeps its measured percentage without a chart", () => {
+  const full = { ...bucket, id: "3p", reset_time: null, remaining_fraction: 1 };
+  assert.deepEqual(quotaBucketText(full, now), {
+    pct: 100, remainingLabel: "100% left", resetLabel: "Next 5h starts on use",
+  });
+});
+
+test("unknown windows and scheduled windows retain their existing fallbacks", () => {
+  const unread = { ...bucket, remaining_fraction: null };
+  assert.deepEqual(quotaBucketText({ ...unread, window: "other", reset_time: null }, now), {
+    pct: null, remainingLabel: "N/A", resetLabel: "No scheduled reset",
+  });
+  assert.deepEqual(quotaBucketText(unread, now), {
+    pct: null, remainingLabel: "N/A", resetLabel: null,
+  });
 });
 
 test("Claude keeps the waiting 5h chart between weekly and Fable windows", () => {
