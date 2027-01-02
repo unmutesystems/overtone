@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, formatTime } from "../api";
 import type { CostAnalyticsResponse, OverviewResponse, ProviderId, QuotaBurndownSeries, QuotaHistoryResponse, QuotaUsage } from "../types";
-import { activeBurndown, BucketBurndown } from "./QuotaBurndown";
+import { activeBurndown } from "./quotaWindow";
+import { BucketBurndown } from "./QuotaBurndown";
 import { BrandLogo } from "./BrandLogo";
 import { Empty, errorText, Panel, ResetTime, toText, useThrottled } from "./shared";
 import { useLoadError, useStatusToast } from "./toast";
@@ -45,7 +46,7 @@ export function QuotaPanel({ overview, revision, historyRefresh, actions }: {
   useEffect(scheduleHistory, [revision, scheduleHistory]);
   useEffect(() => { if (historyRefresh) void loadHistory(); }, [historyRefresh]);
 
-  const now = Date.parse(history?.generated_at ?? "");
+  const now = Date.now();
   const events = limits?.claude_recent_limit_events ?? [];
   const antigravity = overview.antigravity_orchestrator_usage ?? limits?.antigravity;
   const claudeNote = limits?.claude_plan_quota?.note;
@@ -150,10 +151,10 @@ function QuotaGroups({ usage, now, series }: {
 }) {
   // Keep the provider order within each set, with chartless buckets below the plots.
   const items = usage.groups.flatMap(group => group.buckets.map(b => {
-    const matches = series.filter(item => item.bucket_id === b.id);
+    const matches = series.filter(item => item.bucket_id === (b.id || b.name));
     const match = matches.length === 1 ? matches[0] : matches.find(item => item.group_name === group.name);
-    const chart = match && Date.parse(b.reset_time ?? "") > now ? activeBurndown(match, now) : null;
-    return { group, b, chart, priority: chart?.remaining != null ? 2 : b.reset_time ? 1 : 0 };
+    const chart = activeBurndown(b, now, match);
+    return { group, b, chart, priority: chart ? 2 : b.reset_time ? 1 : 0 };
   }));
   items.sort((a, b) => b.priority - a.priority);
 
@@ -184,7 +185,7 @@ function QuotaGroups({ usage, now, series }: {
                 {b.reset_time ? <ResetTime iso={b.reset_time} /> : <span className="dim">No scheduled reset</span>}
               </span>
             </div>
-            {chart && <BucketBurndown chart={chart} />}
+            {chart && <BucketBurndown chart={chart} title={b.name || group.name || b.id} />}
           </div>
         );
       })}

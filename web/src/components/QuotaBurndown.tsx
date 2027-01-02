@@ -1,4 +1,4 @@
-import type { QuotaBurndownSeries } from "../types";
+import type { activeBurndown } from "./quotaWindow";
 
 const percent = (fraction: number) => `${Math.round(fraction * 100)}%`;
 
@@ -28,31 +28,13 @@ function pace(remaining: number, elapsed: number, duration: number): Pace {
   return { ...status, summary, projection: { x: end * 100, y: Math.min(rate, 1) * 100 } };
 }
 
-export function activeBurndown(series: QuotaBurndownSeries, now: number) {
-  const reset = Date.parse(series.reset_time ?? "");
-  const start = series.window_start ? Date.parse(series.window_start)
-    : reset - (series.window_seconds ?? 0) * 1000;
-  if (!(start <= now && now < reset)) return null;
-
-  const samples = series.points.map(p => ({ time: Date.parse(p.observed_at), value: p.remaining_fraction }))
-    .filter(p => p.time >= start && p.time <= now && p.value >= 0 && p.value <= 1)
-    .sort((a, b) => a.time - b.time);
-  const remaining = series.current_remaining ?? samples.at(-1)?.value;
-  if (remaining != null) {
-    if (samples.at(-1)?.time === now) samples.pop();
-    samples.push({ time: now, value: remaining });
-  }
-  return { series, now, start, reset, samples, remaining };
-}
-
 type Burndown = NonNullable<ReturnType<typeof activeBurndown>>;
 
-export function BucketBurndown({ chart }: { chart: Burndown }) {
-  const { series, now, start, reset, remaining } = chart;
+export function BucketBurndown({ chart, title }: { chart: Burndown; title: string }) {
+  const { kind, now, start, reset, remaining } = chart;
   const duration = reset - start;
   const elapsed = (now - start) / duration;
-  const title = series.bucket_name || series.group_name || series.bucket_id;
-  const tick = (time: number) => series.window_kind === "7d"
+  const tick = (time: number) => kind === "7d"
     ? new Date(time).toLocaleDateString("en-US", { month: "short", day: "numeric" })
     : new Date(time).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
@@ -62,11 +44,9 @@ export function BucketBurndown({ chart }: { chart: Burndown }) {
     time, value, x: (time - start) / duration * 100, y: (1 - value) * 100,
   }));
   const current = points.at(-1);
-  const path = points.map(p => `${p.x},${p.y}`).join(" ");
-  const curve = points.length === 1 ? `0,0 ${path}` : path;
+  const curve = points.map(p => `${p.x},${p.y}`).join(" ");
   const nowX = `${elapsed * 100}%`;
 
-  if (!current || !status) return <p className="note">Waiting for a quota reading.</p>;
   return (
     <div className="bucket-burndown">
       <svg className="burndown-plot" role="img" aria-label={`${title} remaining, ${tick(start)} to ${tick(reset)}. Dashed line shows ideal pace.`}>
@@ -82,10 +62,14 @@ export function BucketBurndown({ chart }: { chart: Burndown }) {
         <text x="100%" y="100%" dy="18" textAnchor="end">{tick(reset)}</text>
         <line x2="100%" y2="100%" stroke="var(--ink3)" strokeDasharray="5 4"><title>Ideal pace</title></line>
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible">
-          <polygon points={`${points.length === 1 ? 0 : points[0].x},100 ${curve} ${current.x},100`} fill="var(--accent)" fillOpacity=".1" />
-          <polyline points={curve} fill="none" stroke="var(--accent)" strokeWidth="2"
-            strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-          {projection && <line x1={current.x} y1={current.y} x2={projection.x} y2={projection.y}
+          {chart.showCurve && current && (
+            <>
+              <polygon points={`${points[0].x},100 ${curve} ${current.x},100`} fill="var(--accent)" fillOpacity=".1" />
+              <polyline points={curve} fill="none" stroke="var(--accent)" strokeWidth="2"
+                strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+            </>
+          )}
+          {current && projection && <line x1={current.x} y1={current.y} x2={projection.x} y2={projection.y}
             stroke="var(--accent)" strokeWidth="2" strokeDasharray="1 5" strokeLinecap="round"
             vectorEffect="non-scaling-stroke"><title>{status.summary}</title></line>}
         </svg>
@@ -97,8 +81,12 @@ export function BucketBurndown({ chart }: { chart: Burndown }) {
         ))}
       </svg>
       <div className="burndown-pace">
-        <span className={`provider-badge ${status.tone ?? ""}`}>{status.label}</span>
-        <span>{status.summary}</span>
+        {status ? (
+          <>
+            <span className={`provider-badge ${status.tone ?? ""}`}>{status.label}</span>
+            <span>{status.summary}</span>
+          </>
+        ) : <span className="dim">Waiting for a quota reading.</span>}
       </div>
     </div>
   );
