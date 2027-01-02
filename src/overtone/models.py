@@ -103,6 +103,8 @@ class TaskSpec:
     human_effort_minutes: float | None = None
     # Opt-in: let the subagent use the user's external MCP servers (never Overtone itself).
     allow_mcp: bool = False
+    # Opt-in: let the subagent run the remote operations (push, PR, release, deploy) the task explicitly asks for.
+    allow_remote: bool = False
     parent_task_id: str | None = None
     reuse_worktree_from: str | None = None
     extra_instructions: list[str] = field(default_factory=list)
@@ -136,6 +138,8 @@ class TaskSpec:
         ]
         if self.allow_mcp:
             lines.append("- **外部MCPサーバー**: 利用可")
+        if self.allow_remote:
+            lines.append("- **リモート操作**: この仕様に明示されたもののみ許可（push・PR 作成・リリース・デプロイ等）")
         if self.external_project_id:
             lines.append(f"- **外部プロジェクトID**: `{self.external_project_id}`")
         if self.external_task_id:

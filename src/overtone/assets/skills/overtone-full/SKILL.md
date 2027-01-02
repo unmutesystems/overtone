@@ -41,7 +41,7 @@ Use `list_models(refresh=true)` right after the user signs in again. Only the us
 ## Workflow
 
 1. **Check the target**: repository root (`git rev-parse --show-toplevel`) and uncommitted changes; pick the tier and the model.
-2. **`submit_task`**: pass `purpose`, `repo_path`, `model`, `scope`, `acceptance_criteria`, and `test_requirements`; for isolated work also `background`, `prohibitions`, and `expected_deliverables`. Use `read_only=true` when no code changes are wanted, and `allow_mcp=true` only when the task needs the user's external MCP servers. Parallel tasks writing to one repository must use `use_worktree=true`; run dependent steps one after another.
+2. **`submit_task`**: pass `purpose`, `repo_path`, `model`, `scope`, `acceptance_criteria`, and `test_requirements`; for isolated work also `background`, `prohibitions`, and `expected_deliverables`. Use `read_only=true` when no code changes are wanted, and `allow_mcp=true` only when the task needs the user's external MCP servers. Use `allow_remote=true` only for remote operations the user has approved (see Prohibitions). Parallel tasks writing to one repository must use `use_worktree=true`; run dependent steps one after another.
 3. **Wait in the background**: immediately run `overtone wait <task_id...>` as a **background** shell command. It returns when the tasks finish. Do not poll `get_task_status` / `list_tasks` or loop on `sleep`.
    - `--mode any` returns at the first finished task; `rate_limited` also counts as finished.
    - Exit code `124` means `--timeout SECONDS` was reached: wait again. If your shell limits how long a command may run, or cannot run one in the background, pass a `--timeout` shorter than that limit.
@@ -55,7 +55,9 @@ Use `list_models(refresh=true)` right after the user signs in again. Only the us
 ## Prohibitions
 
 - **No paid API fallback**: never use a paid API or enable `allow_paid_api` without the user's explicit permission.
-- **No `git push`, pull request, deploy, or production change** without the user's explicit approval.
+- **No `git push`, pull request, deploy, or production change** without the user's explicit approval, whether done by you or by a subagent.
+  - Subagents are blocked from these by default. Once the user has approved or explicitly requested a heavy one (writing and opening a pull request, a release or deploy with long logs), delegate it with `allow_remote=true` and state the exact operations and target branch in the task. Force pushes stay forbidden, it cannot be combined with `read_only=true`, and follow-ups inherit it.
+  - Run a light one-command push or merge yourself once approved.
 - **No retry loops on `rate_limited`** (or `usage_limit_stopped`): report the state and reset time to the user and ask how to proceed. To move the work to another model, `cancel_task` the waiting one first.
 
 ## Artifacts

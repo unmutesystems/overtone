@@ -23,6 +23,8 @@ from overtone.adapters.claude_code import (
     detect_auth_error,
     detect_usage_limit,
     parse_deliverable_block,
+    remote_allowed,
+    remote_policy_notes,
 )
 from overtone.config import ModelConfig
 from overtone.models import TaskSpec, TaskStatus, TelemetryEvent, UsageInfo
@@ -164,8 +166,18 @@ class CodexCliAdapter(AgentAdapter):
         )
 
     def _build_system_prompt(self, spec: TaskSpec, workdir: Path) -> str:
+        boundary_note = (
+            "NEVER run git push, gh pr create, git merge into main, deploy scripts, or modify files "
+            "outside the assigned working directory."
+        )
         if spec.read_only:
             mode_note = "This is a READ-ONLY analysis/review task. Do NOT modify files or create commits."
+        elif remote_allowed(spec):
+            mode_note, boundary_note = remote_policy_notes(spec)
+            mode_note += (
+                " If the sandbox blocks writing git metadata or network access, do not work around it: "
+                "leave the changes in place and report which operations were not done."
+            )
         elif spec.use_worktree:
             mode_note = (
                 "Work strictly inside your assigned Git worktree. "
@@ -184,8 +196,7 @@ class CodexCliAdapter(AgentAdapter):
             f"Assigned working directory: {workdir}\n"
             "Safety rules:\n"
             f"1. {mode_note}\n"
-            "2. NEVER run git push, gh pr create, git merge into main, deploy scripts, or modify files "
-            "outside the assigned working directory.\n"
+            f"2. {boundary_note}\n"
             "3. Follow all Prohibitions (変更禁止事項) and Acceptance Criteria (受入条件) strictly.\n"
             "4. Run all requested tests and report exact commands and pass/fail results.\n"
             "5. At the very end of your final response, output a structured JSON deliverable enclosed exactly as:\n"

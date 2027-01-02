@@ -49,7 +49,11 @@ _FULL_INSTRUCTIONS = (
     "use an isolated Git worktree (use_worktree=true) for parallel, large, or high-risk work, or to protect "
     "uncommitted changes. "
     "Subagents have no external MCP servers by default; pass allow_mcp=True to submit_task when the task needs "
-    "them (e.g. research in Notion).\n\n"
+    "them (e.g. research in Notion). Subagents also cannot push, open pull requests, release, or deploy by default. "
+    "When the user has approved or explicitly requested such an operation and it is heavy (e.g. writing and opening a "
+    "pull request, or a release or deploy with long logs), delegate it with allow_remote=True and state the exact "
+    "operations and target branch in the task; run a light one-command push or merge yourself. Never change a remote "
+    "without the user's approval.\n\n"
     "Artifacts: use publish_artifact to show the user an explanation, diagram, or verification form in the "
     "Overtone GUI and give them the returned url. Read their answers and attachments with get_artifact, and "
     "find earlier artifacts with list_artifacts."
@@ -240,6 +244,7 @@ def create_mcp_server(
         human_effort_minutes: float | None = None,
         orchestrator_session_id: str | None = None,
         allow_mcp: bool = False,
+        allow_remote: bool = False,
     ) -> dict[str, Any]:
         """Register a structured task specification and start asynchronous execution.
 
@@ -249,6 +254,11 @@ def create_mcp_server(
 
         allow_mcp=True lets the subagent use the user's external MCP servers (e.g. Notion), including their
         write tools, without asking. Overtone's own tools stay unavailable to it. Follow-ups inherit the setting.
+
+        allow_remote=True lets the subagent run the remote operations the task explicitly states (git push, pull
+        request, release, deploy). Use it only when the user has approved or requested them, and name the operations
+        and target branch in the task. Force pushes stay forbidden. It cannot be combined with read_only=True.
+        Follow-ups inherit the setting.
         """
         payload = {
             "purpose": purpose,
@@ -274,10 +284,10 @@ def create_mcp_server(
             "human_effort_minutes": human_effort_minutes,
             "orchestrator_session_id": _sanitize_session_id(orchestrator_session_id or "") or session_id,
         }
-        if allow_mcp:
-            # Omitted when False so a daemon that predates the option still accepts the task. When True, such a
-            # daemon's error is raised rather than running the task without MCP.
-            payload["allow_mcp"] = True
+        # Omitted when False so a daemon that predates the option still accepts the task. When True, such a
+        # daemon's error is raised rather than running the task without the option.
+        opt_ins = {"allow_mcp": allow_mcp, "allow_remote": allow_remote}
+        payload.update({name: True for name, enabled in opt_ins.items() if enabled})
         with _visible_errors():
             if enable_daemon_proxy:
                 try:
@@ -294,11 +304,12 @@ def create_mcp_server(
                             base_url, "POST", "/api/tasks", json_body=legacy, timeout=AUTH_CHECK_TIMEOUT_SECONDS
                         )
                 except ValueError as exc:
-                    if "unexpected keyword argument 'allow_mcp'" not in str(exc):
+                    unknown = next((n for n in opt_ins if f"unexpected keyword argument '{n}'" in str(exc)), None)
+                    if unknown is None:
                         raise
                     # Only a ToolError's message reaches the client.
                     raise ToolError(
-                        f"The running Overtone daemon predates allow_mcp; restart it and submit again. ({exc})"
+                        f"The running Overtone daemon predates {unknown}; restart it and submit again. ({exc})"
                     ) from exc
                 if proxied is not None:
                     return proxied

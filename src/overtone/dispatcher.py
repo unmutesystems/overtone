@@ -684,9 +684,18 @@ class AgentDispatcher:
         task_id: str | None = None,
         orchestrator_session_id: str | None = None,
         allow_mcp: bool = False,
+        allow_remote: bool = False,
     ) -> dict[str, Any]:
         if not purpose or not purpose.strip():
             raise ValueError("INVALID_SPEC: 'purpose' must be non-empty.")
+        # Strict, because a truthy string such as "false" must never lift the remote guard.
+        if not isinstance(allow_remote, bool):
+            raise ValueError("INVALID_REQUEST: 'allow_remote' must be a boolean.")
+        if read_only and allow_remote:
+            raise ValueError(
+                "INVALID_REQUEST: read_only=True and allow_remote=True cannot be combined; "
+                "a read-only task never changes a remote."
+            )
 
         resolved_model = await self._require_available_model(model)
         effective_use_worktree = (not read_only) if use_worktree is None else bool(use_worktree)
@@ -756,6 +765,7 @@ class AgentDispatcher:
             external_task_id=external_task_id,
             human_effort_minutes=human_effort_minutes,
             allow_mcp=bool(allow_mcp),
+            allow_remote=allow_remote,
             parent_task_id=parent_task_id,
             reuse_worktree_from=reuse_worktree_from,
             extra_instructions=list(extra_instructions or []),
@@ -847,6 +857,7 @@ class AgentDispatcher:
             reuse_worktree_from=reuse_from,
             extra_instructions=extra,
             allow_mcp=parent_spec.allow_mcp,
+            allow_remote=parent_spec.allow_remote,
         )
         self.store.add_event(
             task_id,

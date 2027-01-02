@@ -173,6 +173,49 @@ def _mcp_allow_rules(server_names: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(["mcp__*", *rules]))
 
 
+# The standard remote guards that allow_remote=True lifts. Anything else in disallowed_tools stays.
+_REMOTE_TOOL_GUARDS = frozenset({"Bash(git push*)", "Bash(gh pr create*)", "Bash(gh release*)"})
+# Always applied with allow_remote=True: "Bash(git push*)" no longer covers force pushes.
+_HARD_REMOTE_GUARDS = (
+    "Bash(git push*--force*)",
+    "Bash(git push* -f*)",
+    "Bash(git push* +*)",
+    "Bash(git push*--mirror*)",
+    "Bash(git remote set-url*)",
+)
+
+
+def remote_allowed(spec: TaskSpec) -> bool:
+    """Whether the remote guards are lifted; never for a read-only task, even if a spec sets both."""
+    return spec.allow_remote and not spec.read_only
+
+
+def remote_policy_notes(spec: TaskSpec) -> tuple[str, str]:
+    """(mode, boundary) safety rules shared by every CLI adapter for a task with allow_remote=True."""
+    if spec.use_worktree:
+        mode_note = (
+            "Work strictly inside your assigned Git worktree. "
+            "When you complete code changes and tests, create a clean local git commit with a concise commit message "
+            "on the current branch, or on the branch the task specification names. "
+            "You may create or switch local branches when the requested remote operations need it."
+        )
+    else:
+        mode_note = (
+            "Work directly inside the assigned working directory (lightweight direct-edit mode). "
+            "Create local commits and branches only as needed for the requested remote operations, and commit only "
+            "files that belong to this task. Do NOT run git reset, git checkout --, or revert unrelated files."
+        )
+    boundary_note = (
+        "This task may change remotes: run ONLY the remote operations (git push, gh pr create, gh release, merge, "
+        "deploy, and the like) that the task specification explicitly states, and report anything else that seems "
+        "necessary instead of doing it. Push only to the branches the specification names; if it names none, use a "
+        "dedicated task branch, never the default branch. NEVER force push (--force, --force-with-lease, -f, "
+        "--mirror, or a +refspec), run git remote set-url, touch branches outside the specification, or modify files "
+        "outside the assigned working directory."
+    )
+    return mode_note, boundary_note
+
+
 class ClaudeCodeAdapter(AgentAdapter):
     """Runs Claude Fable / Opus / Sonnet via Claude Code CLI with stream-json passive telemetry."""
 
@@ -389,6 +432,8 @@ class ClaudeCodeAdapter(AgentAdapter):
             boundary_note = (
                 "NEVER run git push, gh pr create, deploy scripts, or modify files outside the assigned working directory."
             )
+        elif remote_allowed(spec):
+            mode_note, boundary_note = remote_policy_notes(spec)
         elif spec.use_worktree:
             mode_note = (
                 "Work strictly inside your assigned Git worktree. "
@@ -465,11 +510,16 @@ class ClaudeCodeAdapter(AgentAdapter):
         if allowed_tools:
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
 
+        allow_remote = remote_allowed(spec)
         disallowed = list(cfg.disallowed_tools)
+        if allow_remote:
+            disallowed = [pattern for pattern in disallowed if pattern not in _REMOTE_TOOL_GUARDS]
+            disallowed.extend(pattern for pattern in _HARD_REMOTE_GUARDS if pattern not in disallowed)
         if "mcp__overtone__*" not in disallowed:
             disallowed.append("mcp__overtone__*")
         if not spec.use_worktree and not spec.read_only:
-            for pattern in ("Bash(git commit*)", "Bash(git reset*)"):
+            # A direct-edit task that opens a pull request has to commit first.
+            for pattern in ("Bash(git reset*)",) if allow_remote else ("Bash(git commit*)", "Bash(git reset*)"):
                 if pattern not in disallowed:
                     disallowed.append(pattern)
 

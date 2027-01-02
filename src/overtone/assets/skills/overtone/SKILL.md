@@ -35,13 +35,17 @@ description: >-
   - モデルの ON/OFF と `role` はユーザーが GUI の Usage タブで変更する（daemon 再起動不要）。エージェントは勝手に変更しない。
   - Gemini（`provider` が `agy_cli`）の `read_only=true` はシェルコマンドも禁止されるため、`git diff` やテスト実行が必要なレビューには他の provider のモデルを使う。推論レベルはモデル ID に含まれるので、`effort` は通常指定しない。
   - コード変更を伴わない調査・設計・レビューは `read_only=true` を指定する。
-  - Codex の書き込みタスクは既定で `danger-full-access` sandbox（`read_only=true` は `read-only`）。`config.yaml` で `codex_cli.sandbox: workspace-write` にしている場合は、ネットワークアクセスがなく git メタデータに書き込めないため、依存関係の取得が必要なタスクは割り当てない（未コミットの worktree 変更は Overtone が成功後にコミットする）。
+  - Codex の書き込みタスクは既定で `danger-full-access` sandbox（`read_only=true` は `read-only`）。`config.yaml` で `codex_cli.sandbox: workspace-write` にしている場合は、ネットワークアクセスがなく git メタデータに書き込めないため、依存関係の取得が必要なタスクや `allow_remote=true` のタスクは割り当てない（未コミットの worktree 変更は Overtone が成功後にコミットする）。
 
 ## Step 3: タスク委譲 (`submit_task`)
 
 - **隔離委譲（`use_worktree=true`）**: `purpose` / `background` / `scope` / `prohibitions` / `acceptance_criteria` / `test_requirements` / `expected_deliverables` / `model` / `repo_path` を漏れなく構造化して渡す。
 - **軽量委譲（`use_worktree=false` または `read_only=true`）**: 要点（`purpose`, `repo_path`, `model`, `scope`, `acceptance_criteria`, `test_requirements` 等）に絞って簡潔に渡す。直編集モードでは子エージェントの勝手な `git commit` が自動禁止される。
 - 外部 MCP（Notion 等）を使う調査が必要なタスクだけ `allow_mcp=true` を指定する（opt-in。既定では指定しない）。
+- サブエージェントの push・PR 作成・リリース・デプロイは既定で禁止。ユーザーが許可・明示指示した重い操作（差分要約からの PR 作成、ログの多いリリースやデプロイ等）だけ `allow_remote=true` で委譲する（opt-in）。
+  - 実行してよい操作・対象ブランチ・PR の base を `purpose` / `acceptance_criteria` に明記し、`prohibitions` と矛盾させない。強制 push と `git remote set-url` は常に禁止。
+  - `read_only=true` とは併用できない。`send_instruction` の追加指示にも引き継がれる。
+  - 1コマンドで終わる軽い push / merge は、許可があれば親が直接実行してよい。無許可のリモート反映は委譲でも禁止。
 - Conversation ID が分かる場合は先頭8文字を `orchestrator_session_id` に指定する（会話再開時も同じ Orchestrator として紐づく）。
 - 外部トラッカーのプロジェクト ID / タスク ID がある場合は `external_project_id` / `external_task_id` を指定する。
 

@@ -33,10 +33,11 @@ description: Overtone multi-model coding orchestrator rules for Gemini 4 Neon
 
 ## 3. クイックリファレンス（`overtone` MCP）
 
-- **委譲**: `submit_task(purpose, repo_path, model, use_worktree=..., read_only=..., allow_mcp=False, orchestrator_session_id=<会話ID先頭8文字>)` → 直後にバックグラウンドで `overtone wait <task_id...>` → 完了後 `get_result(task_id)`（外部 MCP 参照が必要な調査のみ `allow_mcp=True`）。
+- **委譲**: `submit_task(purpose, repo_path, model, use_worktree=..., read_only=..., allow_mcp=False, allow_remote=False, orchestrator_session_id=<会話ID先頭8文字>)` → 直後にバックグラウンドで `overtone wait <task_id...>` → 完了後 `get_result(task_id)`（外部 MCP 参照が必要な調査のみ `allow_mcp=True`）。
 - **Artifact**: `publish_artifact(title, content, format="markdown"|"html"|"svg", project_name=..., requires_response=...)` で URL を提示 → 応答通知後に `get_artifact(artifact_id)`。
 
 ## 4. 親の行動制限
 
 - `rate_limited` で再試行ループ禁止（待機状態とリセット時刻を報告）。ユーザー明示許可なく有料 API の直接利用や `allow_paid_api` の有効化を行わない。
-- ユーザー明示許可なく `git push`・PR 作成・デプロイ・本番変更を行わない。
+- ユーザー明示許可なく `git push`・PR 作成・デプロイ・本番変更を行わない（委譲でも同じ）。
+- ユーザーが許可・明示指示した PR 作成・リリース・デプロイ等の重い操作は、`allow_remote=True`（opt-in）で委譲できる。実行する操作と対象ブランチをタスク仕様に明記する。1コマンドで終わる軽い push / merge は親が直接実行してよい。

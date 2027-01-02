@@ -25,6 +25,8 @@ from overtone.adapters.claude_code import (
     detect_auth_error,
     detect_usage_limit,
     parse_deliverable_block,
+    remote_allowed,
+    remote_policy_notes,
 )
 from overtone.config import DispatcherConfig, ModelConfig
 from overtone.models import TaskSpec, TaskStatus, TelemetryEvent, UsageInfo
@@ -50,6 +52,13 @@ _DENIED_COMMANDS = (
     "command(git remote set-url)",
     "command(gh pr create)",
     "command(gh release)",
+)
+# With allow_remote=True. Rules match command prefixes, so a force flag after other arguments is left to the prompt.
+_DENIED_COMMANDS_REMOTE = (
+    "command(git remote set-url)",
+    "command(git push --force)",
+    "command(git push --force-with-lease)",
+    "command(git push -f)",
 )
 # A task checks auth at submit, prepare, and execute; `agy models` takes seconds each time.
 _PLAN_CACHE_SECONDS = 60.0
@@ -247,12 +256,18 @@ class AgyCliAdapter(AgentAdapter):
         )
 
     def _build_system_prompt(self, spec: TaskSpec, workdir: Path) -> str:
+        boundary_note = (
+            "NEVER run git push, gh pr create, git merge into main, deploy scripts, or modify files "
+            "outside the assigned working directory."
+        )
         if spec.read_only:
             mode_note = (
                 "This is a READ-ONLY analysis/review task. Do NOT modify files or create commits. "
                 "File writes and shell commands are disabled; use the read and search tools, and give the complete "
                 "findings in your final response instead of waiting for a plan approval."
             )
+        elif remote_allowed(spec):
+            mode_note, boundary_note = remote_policy_notes(spec)
         elif spec.use_worktree:
             mode_note = (
                 "Work strictly inside your assigned Git worktree. "
@@ -273,8 +288,7 @@ class AgyCliAdapter(AgentAdapter):
             f"Assigned working directory: {workdir}\n"
             "Safety rules:\n"
             f"1. {mode_note}\n"
-            "2. NEVER run git push, gh pr create, git merge into main, deploy scripts, or modify files "
-            "outside the assigned working directory.\n"
+            f"2. {boundary_note}\n"
             "3. Follow all Prohibitions (変更禁止事項) and Acceptance Criteria (受入条件) strictly.\n"
             "4. Run all requested tests and report exact commands and pass/fail results.\n"
             "5. At the very end of your final response, output a structured JSON deliverable enclosed exactly as:\n"
@@ -289,7 +303,8 @@ class AgyCliAdapter(AgentAdapter):
 
     def _build_settings(self, spec: TaskSpec) -> dict[str, Any]:
         """Session settings: approve everything without prompting, except the deny rules, which always win."""
-        deny = [*_DENIED_COMMANDS, "mcp(overtone/*)" if spec.allow_mcp else "mcp(*)"]
+        commands = _DENIED_COMMANDS_REMOTE if remote_allowed(spec) else _DENIED_COMMANDS
+        deny = [*commands, "mcp(overtone/*)" if spec.allow_mcp else "mcp(*)"]
         if spec.read_only:
             deny += ["write_file(*)", "command(*)"]
         return {
