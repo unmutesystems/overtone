@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeBurndown, classifyQuotaWindow } from "./src/components/quotaWindow.ts";
+import { activeBurndown, classifyQuotaWindow, compareQuotaItems } from "./src/components/quotaWindow.ts";
 
 const start = Date.parse("2027-01-02T00:00:00Z");
 const hour = 3600000;
@@ -17,6 +17,27 @@ test("window classification matches provider labels and bucket IDs, with 5h firs
     assert.deepEqual(classifyQuotaWindow(window, id), { kind: "7d", seconds: 604800 });
   }
   assert.deepEqual(classifyQuotaWindow("daily", "other"), { kind: "other", seconds: null });
+});
+
+const item = (id, window, priority = 2) => ({ b: { ...bucket, id, window }, priority });
+const orderedWindows = items => items.sort(compareQuotaItems).map(({ b }) => b.window);
+
+test("Antigravity, Claude and Codex align weekly windows before 5h and scoped weeks", () => {
+  assert.deepEqual(orderedWindows([
+    item("gemini-weekly", "weekly"), item("gemini-5h", "5h"), item("gemini-3p", "3p", 0),
+  ]), ["weekly", "5h", "3p"]);
+  assert.deepEqual(orderedWindows([
+    item("claude-five_hour", "5h"), item("claude-seven_day", "7d"), item("claude-scope-fable", "Fable (7d)"),
+  ]), ["7d", "5h", "Fable (7d)"]);
+  assert.deepEqual(orderedWindows([item("codex-primary", "7d")]), ["7d"]);
+});
+
+test("priority wins, then window rank, preserving provider order for tied scopes", () => {
+  assert.deepEqual(orderedWindows([
+    item("unknown", "weekly", 0), item("daily", "daily", 1), item("z", "Fable (7d)", 1),
+    item("scope-a", "7d", 1), item("short", "5h", 1), item("standard", "weekly", 1),
+    item("active", "5h"),
+  ]), ["5h", "weekly", "5h", "Fable (7d)", "7d", "daily", "weekly"]);
 });
 
 test("overview alone provides the active window and current dot without a synthetic curve", () => {

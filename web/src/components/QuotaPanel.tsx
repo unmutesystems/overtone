@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, formatTime } from "../api";
 import type { CostAnalyticsResponse, OverviewResponse, ProviderId, QuotaBurndownSeries, QuotaHistoryResponse, QuotaUsage } from "../types";
-import { activeBurndown } from "./quotaWindow";
+import { activeBurndown, compareQuotaItems } from "./quotaWindow";
 import { BucketBurndown } from "./QuotaBurndown";
 import { BrandLogo } from "./BrandLogo";
 import { Empty, errorText, Panel, ResetTime, toText, useThrottled } from "./shared";
@@ -149,14 +149,13 @@ function QuotaGroups({ usage, now, series }: {
   now: number;
   series: QuotaBurndownSeries[];
 }) {
-  // Keep the provider order within each set, with chartless buckets below the plots.
   const items = usage.groups.flatMap(group => group.buckets.map(b => {
     const matches = series.filter(item => item.bucket_id === (b.id || b.name));
     const match = matches.length === 1 ? matches[0] : matches.find(item => item.group_name === group.name);
     const chart = activeBurndown(b, now, match);
     return { group, b, chart, priority: chart ? 2 : b.reset_time ? 1 : 0 };
   }));
-  items.sort((a, b) => b.priority - a.priority);
+  items.sort(compareQuotaItems);
 
   return (
     <div className="quota">

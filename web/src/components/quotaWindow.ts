@@ -10,6 +10,21 @@ export function classifyQuotaWindow(window: string, bucketId: string) {
   return { kind: "other", seconds: null };
 }
 
+function quotaWindowRank(bucket: QuotaBucket) {
+  const { kind } = classifyQuotaWindow(bucket.window, bucket.id || bucket.name);
+  if (kind === "7d") {
+    const scoped = /scope/i.test(bucket.id) || /\([^)]+\)/.test(bucket.window);
+    return scoped ? 2 : 0;
+  }
+  return kind === "5h" ? 1 : 3;
+}
+
+type QuotaItem = { b: QuotaBucket; priority: number };
+
+export function compareQuotaItems(a: QuotaItem, b: QuotaItem) {
+  return b.priority - a.priority || quotaWindowRank(a.b) - quotaWindowRank(b.b);
+}
+
 export function activeBurndown(bucket: QuotaBucket, now: number, history?: QuotaBurndownSeries) {
   const { kind, seconds } = classifyQuotaWindow(bucket.window, bucket.id || bucket.name);
   if (!seconds) return null;
