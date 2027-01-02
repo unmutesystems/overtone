@@ -3,6 +3,12 @@
 Release notes for Overtone. `scripts/release.sh` publishes the section of the released version and keeps
 `src/overtone/assets/CHANGELOG.md` (bundled with the package, so that notes are readable offline) identical to this file.
 
+## [1.4.1] - 2027-01-02
+
+### Usage Quotas UI
+
+- Unified quota bucket ordering across Antigravity, Claude, and Codex cards so standard weekly (`weekly` / `7d`) limits align across the top row, followed by `5h` limits, then scoped weekly buckets (such as `Fable (7d)`) and chartless buckets.
+
 ## [1.4.0] - 2027-01-02
 
 ### Terminals Sidebar, Status & Alt-Screen Replay
