@@ -42,7 +42,8 @@ function windowBounds(bucket: QuotaBucket, now: number) {
   if (!seconds) return null;
   const reset = Date.parse(bucket.reset_time ?? "");
   const start = reset - seconds * 1000;
-  if (!bucket.reset_time || reset <= now) return { kind, scheduled: false } as const;
+  const expired = Boolean(bucket.reset_time) && reset <= now;
+  if (!bucket.reset_time || expired) return { kind, scheduled: false, expired } as const;
   if (!(start <= now)) return null;
   return { kind, scheduled: true, start, reset } as const;
 }
@@ -54,7 +55,7 @@ export function nextWindowLabel(kind: string) {
 export function quotaBucketText(bucket: QuotaBucket, now: number) {
   const bounds = windowBounds(bucket, now);
   const waiting = bounds?.scheduled === false;
-  const fraction = bucket.remaining_fraction;
+  const fraction = waiting && bounds.expired ? null : bucket.remaining_fraction;
   const pct = fraction !== null && Number.isFinite(fraction)
     ? Math.min(100, Math.max(0, fraction * 100)) : null;
   return {
@@ -70,7 +71,8 @@ export function activeBurndown(
   const bounds = windowBounds(bucket, now);
   if (!bounds) return null;
   if (!bounds.scheduled) {
-    return hasActiveWindow || bucket.remaining_fraction === null ? bounds : null;
+    if (!bounds.expired && !hasActiveWindow && bucket.remaining_fraction !== null) return null;
+    return { kind: bounds.kind, scheduled: false } as const;
   }
   const { start, reset } = bounds;
 

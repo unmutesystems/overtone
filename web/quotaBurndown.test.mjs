@@ -75,12 +75,25 @@ test("merge only observations from this reset, preserving the overview dot at no
 });
 
 test("start is inclusive, reset is exclusive, and invalid windows are omitted", () => {
-  assert.ok(activeBurndown(bucket, start));
-  for (const time of [start - 1, start + 5 * hour, start + 6 * hour]) {
-    assert.equal(activeBurndown(bucket, time), null);
-  }
+  assert.equal(activeBurndown(bucket, start - 1), null);
+  assert.equal(activeBurndown(bucket, start).scheduled, true);
+  assert.equal(activeBurndown(bucket, start + 5 * hour - 1).scheduled, true);
   assert.equal(activeBurndown({ ...bucket, reset_time: null }, now), null);
   assert.equal(activeBurndown({ ...bucket, window: "other" }, now), null);
+});
+
+test("at and after reset, stale readings are ignored and the waiting frame stays visible", () => {
+  for (const window of ["5h", "7d"]) {
+    const stale = { ...bucket, window, remaining_fraction: 0.4 };
+    const reset = Date.parse(stale.reset_time);
+    assert.equal(quotaBucketText(stale, reset - 1).pct, 40);
+    for (const time of [reset, reset + hour]) {
+      assert.deepEqual(quotaBucketText(stale, time), {
+        pct: null, remainingLabel: "Reset", resetLabel: `Next ${window} starts on use`,
+      });
+      assert.deepEqual(activeBurndown(stale, time), { kind: window, scheduled: false });
+    }
+  }
 });
 
 test("Claude reset windows show when the next window starts without assuming a reading", () => {
@@ -97,6 +110,7 @@ test("Claude reset windows show when the next window starts without assuming a r
 
 test("a full Antigravity 3p bucket keeps its measured percentage without a chart", () => {
   const full = { ...bucket, id: "3p", reset_time: null, remaining_fraction: 1 };
+  assert.equal(activeBurndown(full, now), null);
   assert.deepEqual(quotaBucketText(full, now), {
     pct: 100, remainingLabel: "100% left", resetLabel: "Next 5h starts on use",
   });
