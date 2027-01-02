@@ -1,4 +1,4 @@
-import type { QuotaBucket, QuotaBurndownSeries } from "../types";
+import type { QuotaBucket, QuotaBurndownSeries, QuotaGroup } from "../types";
 
 // Keep in sync with telemetry.classify_quota_window.
 export function classifyQuotaWindow(window: string, bucketId: string) {
@@ -25,12 +25,37 @@ export function compareQuotaItems(a: QuotaItem, b: QuotaItem) {
   return b.priority - a.priority || quotaWindowRank(a.b) - quotaWindowRank(b.b);
 }
 
-export function activeBurndown(bucket: QuotaBucket, now: number, history?: QuotaBurndownSeries) {
+export function quotaItems(groups: QuotaGroup[], now: number, series: QuotaBurndownSeries[]) {
+  return groups.flatMap(group => {
+    const hasActiveWindow = group.buckets.some(b => windowBounds(b, now)?.scheduled);
+    return group.buckets.map(b => {
+      const matches = series.filter(item => item.bucket_id === (b.id || b.name));
+      const match = matches.length === 1 ? matches[0] : matches.find(item => item.group_name === group.name);
+      const chart = activeBurndown(b, now, match, hasActiveWindow);
+      return { group, b, chart, priority: chart ? 2 : b.reset_time ? 1 : 0 };
+    });
+  }).sort(compareQuotaItems);
+}
+
+function windowBounds(bucket: QuotaBucket, now: number) {
   const { kind, seconds } = classifyQuotaWindow(bucket.window, bucket.id || bucket.name);
   if (!seconds) return null;
   const reset = Date.parse(bucket.reset_time ?? "");
   const start = reset - seconds * 1000;
-  if (!(start <= now && now < reset)) return null;
+  if (!bucket.reset_time || reset <= now) return { kind, scheduled: false } as const;
+  if (!(start <= now)) return null;
+  return { kind, scheduled: true, start, reset } as const;
+}
+
+export function activeBurndown(
+  bucket: QuotaBucket, now: number, history?: QuotaBurndownSeries, hasActiveWindow = false,
+) {
+  const bounds = windowBounds(bucket, now);
+  if (!bounds) return null;
+  if (!bounds.scheduled) {
+    return hasActiveWindow || bucket.remaining_fraction === null ? bounds : null;
+  }
+  const { start, reset } = bounds;
 
   // A refresh can leave the previous window's history in memory.
   const series = Date.parse(history?.reset_time ?? "") === reset ? history : undefined;
@@ -43,5 +68,5 @@ export function activeBurndown(bucket: QuotaBucket, now: number, history?: Quota
     if (samples.at(-1)?.time === now) samples.pop();
     samples.push({ time: now, value: remaining });
   }
-  return { kind, now, start, reset, samples, remaining, showCurve: samples.length > 1 };
+  return { ...bounds, now, samples, remaining, showCurve: samples.length > 1 };
 }

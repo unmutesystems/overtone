@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeBurndown, classifyQuotaWindow, compareQuotaItems } from "./src/components/quotaWindow.ts";
+import { activeBurndown, classifyQuotaWindow, compareQuotaItems, quotaItems } from "./src/components/quotaWindow.ts";
 
 const start = Date.parse("2027-01-02T00:00:00Z");
 const hour = 3600000;
@@ -81,4 +81,33 @@ test("start is inclusive, reset is exclusive, and invalid windows are omitted", 
   }
   assert.equal(activeBurndown({ ...bucket, reset_time: null }, now), null);
   assert.equal(activeBurndown({ ...bucket, window: "other" }, now), null);
+});
+
+test("Claude keeps the waiting 5h chart between weekly and Fable windows", () => {
+  const waiting = { ...bucket, reset_time: null, remaining_fraction: null };
+  const weekly = { ...bucket, id: "weekly", window: "7d", reset_time: iso(168) };
+  const fable = { ...weekly, id: "scope-fable", window: "Fable (7d)" };
+  assert.deepEqual(activeBurndown(waiting, now), { kind: "5h", scheduled: false });
+  const items = quotaItems([{ name: "Claude", buckets: [fable, waiting, weekly] }], now, []);
+  assert.deepEqual(items.map(item => item.b.window), ["7d", "5h", "Fable (7d)"]);
+  assert.equal(items[1].chart.scheduled, false);
+});
+
+test("only a scheduled sibling keeps a full unscheduled window visible", () => {
+  const full = { ...bucket, reset_time: null, remaining_fraction: 1 };
+  const weekly = { ...bucket, id: "weekly", window: "7d", reset_time: iso(168) };
+  const items = quotaItems([
+    { name: "3p", buckets: [full] },
+    { name: "Gemini", buckets: [full, weekly] },
+  ], now, []);
+  assert.deepEqual(items.map(item => item.group.name), ["Gemini", "Gemini", "3p"]);
+  assert.equal(items[0].chart.scheduled, true);
+  assert.equal(items[1].chart.scheduled, false);
+  assert.equal(items[2].chart, null);
+});
+
+test("expired weekly windows discard history while waiting for a reset schedule", () => {
+  const weekly = { ...bucket, window: "7d", reset_time: iso(2), remaining_fraction: null };
+  const history = { reset_time: iso(2), points: [point(1, 0.8)] };
+  assert.deepEqual(activeBurndown(weekly, now, history), { kind: "7d", scheduled: false });
 });
