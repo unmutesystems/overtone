@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -218,3 +220,111 @@ async def test_sampler_records_and_stops_cleanly(tmp_path: Path):
     assert _points(disp.store, "codex", "codex-primary") == [0.9]
     await disp.stop()
     assert task.done() and disp._quota_sampler_task is None
+
+
+def test_history_migrates_to_accounts(tmp_path: Path):
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE provider_quota_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, group_name TEXT NOT NULL,
+            bucket_id TEXT NOT NULL, bucket_name TEXT NOT NULL, window TEXT NOT NULL,
+            remaining_fraction REAL NOT NULL, reset_time TEXT, observed_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_quota_history ON provider_quota_history(provider, bucket_id, observed_at);
+        """
+    )
+    conn.execute(
+        "INSERT INTO provider_quota_history (provider, group_name, bucket_id, bucket_name, window, "
+        "remaining_fraction, reset_time, observed_at) VALUES ('p', 'G', 'b', 'Weekly', 'weekly', 0.9, ?, ?)",
+        (RESET.isoformat(), _at(hours=3)),
+    )
+    conn.commit()
+    conn.close()
+
+    DispatcherStore(db).close()
+    store = DispatcherStore(db)  # a second start finds nothing left to migrate
+    assert _points(store) == [0.9]
+    assert store.get_quota_history(accounts={"p": "b@example.com"}) == {}
+    # The old unique index would have rejected another account's point of the same moment.
+    assert store.record_quota_history("p", _snap(_at(hours=3), 0.4), account="b@example.com") == 1
+    store.close()
+
+
+def test_history_is_separate_per_account(store: DispatcherStore):
+    record = lambda account, *a: store.record_quota_history("p", _snap(*a), account=account)
+    assert record("a", _at(hours=2), 0.9) == 1
+    assert record("b", _at(hours=1, minutes=59), 0.9) == 1  # not a repetition of the other account's point
+    assert record("a", _at(hours=1, minutes=58), 0.9) == 0
+    assert record("b", _at(hours=1), 0.2) == 1
+    points = lambda accounts: [
+        p["remaining_fraction"] for p in store.get_quota_history(accounts=accounts).get(("p", "b"), [])
+    ]
+    assert points({"p": "a"}) == [0.9]
+    assert points({"p": "b"}) == [0.9, 0.2]
+    assert points({"p": None}) == points({"other": "a"}) == []
+    assert points(None) == [0.9, 0.9, 0.2]
+
+
+def _login_codex(tmp_path: Path, email: str) -> None:
+    claims = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+    (tmp_path / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"h.{claims}.s"}}), encoding="utf-8")
+
+
+async def _series(disp: AgentDispatcher, provider: str, *, refresh: bool = False) -> list[list[float]]:
+    if refresh:
+        await disp.get_usage(refresh=True)
+    series = (await disp.get_quota_history())["series"]
+    return [[p["remaining_fraction"] for p in s["points"]] for s in series if s["provider"] == provider]
+
+
+async def test_codex_history_follows_the_account(tmp_path: Path):
+    disp = _dispatcher(tmp_path)
+    _login_codex(tmp_path, "x@example.com")
+    _write_session(tmp_path / "sessions", "a.jsonl", (_at(hours=3), 10), (_at(hours=2), 20))
+    assert await _series(disp, "codex") == [[0.9, 0.8]]
+
+    # The old account's last log entry was not collected before the switch.
+    _write_session(tmp_path / "sessions", "b.jsonl", (_at(minutes=1), 99))
+    _login_codex(tmp_path, "y@example.com")
+    assert await _series(disp, "codex", refresh=True) == []
+    quota = (await disp.get_usage())["provider_quotas"]["codex"]
+    assert not quota["available"] and "y@example.com" in quota["reason"]
+
+    _write_session(tmp_path / "sessions", "c.jsonl", (datetime.now(timezone.utc).isoformat(), 5))
+    assert await _series(disp, "codex", refresh=True) == [[0.95]]
+
+    _login_codex(tmp_path, "x@example.com")
+    assert await _series(disp, "codex", refresh=True) == [[0.9, 0.8]]
+
+
+async def test_antigravity_history_follows_the_account(tmp_path: Path):
+    disp = _dispatcher(tmp_path)
+    agy = tmp_path / "agy"
+
+    def login(email: str) -> None:
+        agy.write_text(f"#!/bin/sh\necho 'Signed in as {email} (Google OAuth).'\n", encoding="utf-8")
+        agy.chmod(0o755)
+
+    disp.account_collector.collect_agy = True
+    disp.account_collector.agy_binary = str(agy)
+    usage: dict = {}
+
+    async def collect():
+        return usage
+
+    disp._collect_agy_usage = collect
+    login("a@example.com")
+    usage = {"available": True, **_snap(_at(hours=2), 0.3)}
+    assert await _series(disp, "antigravity") == [[0.3]]
+
+    # A cached snapshot keeps its account; a new one is credited to the new login even without a manual refresh.
+    login("b@example.com")
+    assert await _series(disp, "antigravity") == [[0.3]]
+    usage = {"available": True, **_snap(_at(hours=1), 0.9)}
+    assert await _series(disp, "antigravity") == [[0.9]]
+
+    login("a@example.com")
+    usage = {"available": True, **_snap(_at(minutes=5), 0.2)}
+    assert await _series(disp, "antigravity", refresh=True) == [[0.3, 0.2]]

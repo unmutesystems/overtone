@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from overtone.adapters.base import AuthCheckResult
+from overtone.adapters.claude_code import ClaudeCodeAdapter
 from overtone.dispatcher import AgentDispatcher
 from overtone.storage import DispatcherStore
 from overtone.telemetry import (
@@ -23,7 +25,7 @@ from overtone.telemetry import (
     parse_codex_app_server_rate_limits,
     read_codex_account,
 )
-from tests.conftest import make_mock_registry, make_test_config
+from tests.conftest import make_mock_registry, make_spec, make_test_config, write_fake_claude
 
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 FUTURE = int((NOW + timedelta(days=3)).timestamp())
@@ -408,3 +410,137 @@ async def test_overview_and_cost_expose_accounts_without_tokens(tmp_path: Path, 
     dumped = json.dumps([overview, cost])
     assert not any(secret in dumped for secret in secrets)
     dispatcher.store.close()
+
+
+def test_provider_quotas_migrate_to_account_key(tmp_path: Path):
+    db = tmp_path / "d.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE provider_quotas (provider TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    legacy = _snapshot(_claude_line(0.2))
+    conn.execute("INSERT INTO provider_quotas VALUES ('claude', ?, '2026-01-01')", (json.dumps(legacy),))
+    conn.commit()
+    conn.close()
+
+    store = DispatcherStore(db)
+    assert store.get_provider_quota("claude") == legacy
+    # Whose data it was is unknown, so no named account gets it.
+    assert store.get_provider_quota("claude", account="b@example.com") is None
+    assert store.has_provider_quota("claude") and not store.has_provider_quota("codex")
+    store.save_provider_quota("claude", _snapshot(_claude_line(0.7)), account="b@example.com")
+    store.close()
+
+    reopened = DispatcherStore(db)
+    remaining = lambda account: _buckets(reopened.get_provider_quota("claude", account=account))[
+        "claude-seven_day"
+    ]["remaining_fraction"]
+    assert (remaining(""), remaining("b@example.com")) == (0.8, 0.3)
+    schema = lambda s: [tuple(r) for r in s._conn.execute("PRAGMA table_info(provider_quotas)")]
+    new = DispatcherStore(tmp_path / "new.db")
+    assert schema(reopened) == schema(new)
+    assert [r[1] for r in schema(new) if r[5]] == ["provider", "account"]
+    new.close()
+    reopened.close()
+
+
+def test_codex_snapshots_are_replaced_not_merged(tmp_path: Path):
+    store = DispatcherStore(tmp_path / "d.db")
+    groups = [{"name": n, "buckets": [{"id": n, "remaining_fraction": 0.5}]} for n in ("Codex", "Spark")]
+    newer = {"groups": groups, "collected_at": "2026-01-02T00:00:00Z"}
+    store.save_provider_quota("codex", newer)
+    store.save_provider_quota("codex", {"groups": groups[:1], "collected_at": "2026-01-01T00:00:00Z"})
+    assert store.get_provider_quota("codex") == newer
+    store.close()
+
+
+def _login_claude(tmp_path: Path, email: str) -> str:
+    return _fake_cli(tmp_path / "claude", "auth status", json.dumps({"loggedIn": True, "email": email}))
+
+
+async def _claude_event(dispatcher: AgentDispatcher, utilization: float, account: str | None) -> None:
+    events, _ = parse_claude_stream_json_line("t", _claude_line(utilization), default_model="m")
+    if account:
+        events[0].details["account"] = account
+    await dispatcher._emit_event(events[0])
+
+
+async def _claude_view(dispatcher: AgentDispatcher, *, refresh: bool = False) -> tuple:
+    """(account, remaining, burndown points) of Claude, after checking that every endpoint agrees."""
+    usage = await dispatcher.get_usage(refresh=refresh)
+    overview = await dispatcher.get_overview()
+    limits = (await dispatcher.get_cost_analytics())["plan_limits_and_resets"]
+    quotas = [usage["provider_quotas"]["claude"], overview["provider_quotas"]["claude"], limits["providers"]["claude"]]
+    assert quotas[0] == quotas[1] == quotas[2]
+    quota = quotas[0]
+    assert (limits["claude_plan_quota"]["status"] == "observed") == quota["available"]
+    series = [s for s in (await dispatcher.get_quota_history())["series"] if s["provider"] == "claude"]
+    if not quota["available"]:
+        assert quota["account"] in quota["reason"] and series == []
+        return quota["account"], None, []
+    remaining = _buckets(quota)["claude-seven_day"]["remaining_fraction"]
+    assert [s["current_remaining"] for s in series] == [remaining]
+    return quota["account"], remaining, [p["remaining_fraction"] for p in series[0]["points"]]
+
+
+async def test_switching_claude_accounts_switches_quota_and_burndown(tmp_path: Path):
+    a, b = "a@example.com", "b@example.com"
+    dispatcher = _dispatcher(tmp_path)
+    dispatcher.account_collector.claude_binary = _login_claude(tmp_path, a)
+    past = (NOW - timedelta(hours=2)).isoformat()
+    _write_log(dispatcher.config.tasks_dir, "past", _claude_line(0.1, written_at=past))
+    # The first account ever seen is seeded from the logs.
+    assert await _claude_view(dispatcher) == (a, 0.9, [0.9])
+    await _claude_event(dispatcher, 0.4, None)  # no account in the event: the current login
+    assert await _claude_view(dispatcher) == (a, 0.6, [0.9, 0.6])
+
+    _login_claude(tmp_path, b)
+    assert await _claude_view(dispatcher, refresh=True) == (b, None, [])
+    # A task started before the switch still reports the quota of its own account.
+    await _claude_event(dispatcher, 0.5, a)
+    assert await _claude_view(dispatcher) == (b, None, [])
+    dispatcher.store.close()
+
+    # Neither does a restart seed the new account from the old account's logs.
+    dispatcher = _dispatcher(tmp_path)
+    dispatcher.account_collector.claude_binary = str(tmp_path / "claude")
+    assert await _claude_view(dispatcher) == (b, None, [])
+    await _claude_event(dispatcher, 0.05, b)
+    assert await _claude_view(dispatcher) == (b, 0.95, [0.95])
+
+    _login_claude(tmp_path, a)
+    assert await _claude_view(dispatcher, refresh=True) == (a, 0.5, [0.9, 0.6, 0.5])
+    dispatcher.store.close()
+
+
+async def test_data_of_older_versions_is_not_shown_for_a_known_account(tmp_path: Path):
+    dispatcher = _dispatcher(tmp_path)
+    _write_log(dispatcher.config.tasks_dir, "past", _claude_line(0.1))
+    dispatcher.store.save_provider_quota("claude", _snapshot(_claude_line(0.2)))
+    dispatcher.account_collector.claude_binary = _login_claude(tmp_path, "b@example.com")
+    assert await _claude_view(dispatcher) == ("b@example.com", None, [])
+    assert dispatcher.store.get_quota_history() == {}
+    dispatcher.store.close()
+
+
+async def test_claude_adapter_tags_quota_events_with_the_login(tmp_path: Path):
+    line = json.loads(_claude_line())
+    fake = write_fake_claude(tmp_path / "claude", [line, {"type": "result", "result": "ok"}])
+    fake.write_text(fake.read_text().replace("'loggedIn': True", "'loggedIn': True, 'email': 'b@example.com'"))
+    cfg = make_test_config(tmp_path / "state", claude_binary=str(fake), use_mock_models=False)
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    events = []
+
+    async def on_event(event):
+        events.append(event)
+
+    await ClaudeCodeAdapter(cfg).execute(
+        spec=make_spec(tmp_path, use_worktree=False),
+        model=cfg.models["claude-sonnet-5-6"],
+        workdir=tmp_path,
+        task_dir=task_dir,
+        cancel_event=asyncio.Event(),
+        on_event=on_event,
+    )
+    assert [e.details["account"] for e in events if e.event_type == "quota_snapshot"] == ["b@example.com"]

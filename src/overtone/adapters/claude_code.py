@@ -23,6 +23,7 @@ from overtone.security import (
 )
 from overtone.telemetry import (
     enrich_usage_costs,
+    parse_claude_auth_status,
     parse_claude_stream_json_line,
     parse_rate_limit_reset_at,
 )
@@ -334,6 +335,7 @@ class ClaudeCodeAdapter(AgentAdapter):
 
         safe_details = {
             "loggedIn": logged_in,
+            "email": parse_claude_auth_status(json.dumps(data)),
             "authMethod": auth_method,
             "apiProvider": api_provider,
             "subscriptionType": subscription_type,
@@ -626,6 +628,9 @@ class ClaudeCodeAdapter(AgentAdapter):
                                 if mid in seen_turn_msg_ids:
                                     continue
                                 seen_turn_msg_ids.add(mid)
+                        elif ev.event_type == "quota_snapshot" and auth.details.get("email"):
+                            # The user may log in to another account while this task runs.
+                            ev.details["account"] = auth.details["email"]
                         await on_event(ev)
 
         async def _read_stderr() -> None:

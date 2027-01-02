@@ -133,6 +133,10 @@ class _SlotLimiter:
         self._release()
 
 
+# Runtime setting holding the current Codex account and when it was first seen as such.
+_CODEX_ACCOUNT_SETTING = "codex_quota_account"
+
+
 def _apply_override(model: ModelConfig, override: ModelOverride | None) -> ModelConfig:
     if override is None:
         return model
@@ -211,6 +215,9 @@ class AgentDispatcher:
             claude_binary=self.config.claude_code.binary if self._enabled_models("claude_code") else None,
             agy_binary=self.config.agy_cli.binary,
         )
+        # The live snapshot last seen per provider, with the account that was logged in when it was taken.
+        self._snapshot_accounts: dict[str, tuple[dict[str, Any], str | None]] = {}
+        self._snapshot_accounts_lock = asyncio.Lock()
         self._claude_quota_seeded = False
         self._quota_history_seeded: set[str] = set()
         self._quota_history_seed_lock = asyncio.Lock()
@@ -303,6 +310,7 @@ class AgentDispatcher:
         self.agy_collector.invalidate()
         self.codex_collector.invalidate()
         self.account_collector.invalidate()
+        self._snapshot_accounts.clear()
 
     async def _available_models_hint(self) -> str:
         candidates = [m for m in self.effective_models() if self._is_runnable_by_policy(m)]
@@ -508,11 +516,16 @@ class AgentDispatcher:
         if event.event_type == "quota_snapshot":
             # Account-wide state, not task activity: keep it out of the task's event stream.
             try:
-                self.store.save_provider_quota("claude", event.details["quota"])
+                # The task's own login, which may no longer be the current one.
+                account = event.details.get("account")
+                if not account:
+                    account = (await self.account_collector.collect())["claude"]
+                self.store.save_provider_quota("claude", event.details["quota"], account=account)
             except Exception:  # quota display must never fail a running task
                 logger.warning("Could not persist Claude quota snapshot", exc_info=True)
+                return 0
             # Seed first: a live point would otherwise make the history look already seeded.
-            await self._record_quota_history("claude", event.details.get("quota"))
+            await self._record_quota_history("claude", event.details["quota"], account=account)
             return 0
         event_id = self.store.record_event(event)
         payload = event.to_dict()
@@ -1327,17 +1340,44 @@ class AgentDispatcher:
             return {"available": False, "groups": [], "reason": "agy usage collection is disabled in configuration."}
         return await self.agy_collector.collect()
 
-    async def _claude_quota_snapshot(self) -> dict[str, Any] | None:
-        snapshot = self.store.get_provider_quota("claude")
-        if snapshot is None and not self._claude_quota_seeded:
+    async def _claude_quota_snapshot(self, account: str | None = None) -> dict[str, Any] | None:
+        """The account's stored snapshot. None until one is observed: another account's is never substituted."""
+        snapshot = self.store.get_provider_quota("claude", account=account)
+        # Logs do not name their account, so they are only trusted while nothing has been stored for any account.
+        if snapshot is None and not self._claude_quota_seeded and not self.store.has_provider_quota("claude"):
             self._claude_quota_seeded = True
             seeded = await asyncio.to_thread(find_claude_quota_in_logs, self.config.tasks_dir)
             if seeded:
-                self.store.save_provider_quota("claude", seeded)
-            snapshot = self.store.get_provider_quota("claude")
+                self.store.save_provider_quota("claude", seeded, account=account)
+            snapshot = self.store.get_provider_quota("claude", account=account)
         return snapshot
 
-    async def _seed_quota_history(self, provider: str) -> None:
+    def _codex_logs_since(self, account: str | None) -> str:
+        """Session logs do not name their account. Those older than this time may be another account's.
+
+        Empty (no limit) as long as only one account has ever been seen.
+        """
+        account = account or ""
+        try:
+            current = json.loads(self.store.get_runtime_setting(_CODEX_ACCOUNT_SETTING) or "{}")
+        except json.JSONDecodeError:
+            current = {}
+        if current.get("account") != account:
+            is_first = not current and self.store.get_quota_accounts("codex") <= {account}
+            current = {"account": account, "since": "" if is_first else utc_now_iso()}
+            self.store.set_runtime_setting(_CODEX_ACCOUNT_SETTING, json.dumps(current))
+        return str(current.get("since") or "")
+
+    def _codex_quota_snapshot(self, observed: dict[str, Any] | None, account: str | None) -> dict[str, Any] | None:
+        """The account's latest snapshot, after storing `observed` if it belongs to that account."""
+        since = self._codex_logs_since(account)
+        if observed:
+            from_logs = observed.get("source") == "codex_session_log"
+            if not from_logs or (parse_utc_iso(observed.get("collected_at")) or "") >= since:
+                self.store.save_provider_quota("codex", observed, account=account)
+        return self.store.get_provider_quota("codex", account=account)
+
+    async def _seed_quota_history(self, provider: str, account: str | None) -> None:
         """Once per process, backfill an empty Claude/Codex history from local logs (no CLI is run)."""
         if provider not in ("claude", "codex"):
             return
@@ -1345,72 +1385,110 @@ class AgentDispatcher:
             if provider in self._quota_history_seeded:
                 return
             self._quota_history_seeded.add(provider)
-            if self.store.has_quota_history(provider):
+            # With another account on record, the logs cannot be attributed to this one.
+            if self.store.has_quota_history(provider) or self.store.get_quota_accounts(provider) - {account or ""}:
                 return
 
             def seed() -> None:
                 if provider == "claude":
                     snapshots = collect_claude_quota_history_in_logs(self.config.tasks_dir)
                 else:
-                    snapshots = self.codex_collector.collect_history()
-                self.store.record_quota_history_batch(provider, snapshots)
+                    since = self._codex_logs_since(account)
+                    snapshots = [s for s in self.codex_collector.collect_history() if s["collected_at"] >= since]
+                self.store.record_quota_history_batch(provider, snapshots, account=account)
 
             await asyncio.to_thread(seed)
 
-    async def _record_quota_history(self, provider: str, snapshot: dict[str, Any] | None) -> None:
+    async def _record_quota_history(
+        self, provider: str, snapshot: dict[str, Any] | None, *, account: str | None = None
+    ) -> None:
         try:
-            await self._seed_quota_history(provider)
+            await self._seed_quota_history(provider, account)
             if snapshot:
-                self.store.record_quota_history(provider, snapshot)
+                self.store.record_quota_history(provider, snapshot, account=account)
         except Exception:  # history is display-only and must never fail a task or a page
             logger.warning("Could not record %s quota history", provider, exc_info=True)
 
-    async def _collect_quota_snapshots(self, agy_usage: dict[str, Any]) -> dict[str, dict[str, Any] | None]:
-        """Latest observed snapshot per provider, also appended to the quota history."""
+    async def _quota_accounts(
+        self, live: dict[str, dict[str, Any] | None], *, claude_email: str | None = None
+    ) -> dict[str, str | None]:
+        """The account of each provider, where `live` holds the snapshots just read from the provider CLIs.
+
+        Accounts are cached for longer than snapshots, so after a login change a new snapshot could be credited to the
+        previous account. Each new snapshot therefore gets a fresh lookup, and keeps that account while it is cached.
+        """
+        async with self._snapshot_accounts_lock:
+            seen = self._snapshot_accounts
+            fresh = {
+                provider: snapshot
+                for provider, snapshot in live.items()
+                if snapshot is not None and (provider not in seen or seen[provider][0] is not snapshot)
+            }
+            if fresh:
+                self.account_collector.invalidate()
+            accounts = dict(await self.account_collector.collect(claude_email=claude_email))
+            for provider, snapshot in live.items():
+                if provider in fresh:
+                    seen[provider] = (snapshot, accounts[provider])
+                elif snapshot is not None and provider in seen:
+                    accounts[provider] = seen[provider][1]
+            return accounts
+
+    async def _collect_quota_snapshots(
+        self, agy_usage: dict[str, Any], *, claude_email: str | None = None
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, str | None]]:
+        """Latest snapshot of each provider's current account, also appended to the quota history, and the accounts."""
+        agy_available = bool(agy_usage.get("available"))
+        codex = await self.codex_collector.collect()
+        accounts = await self._quota_accounts(
+            {"antigravity": agy_usage if agy_available else None, "codex": codex}, claude_email=claude_email
+        )
         agy_snapshot = None
-        if agy_usage.get("available"):
+        if agy_available:
             agy_snapshot = {
                 "groups": agy_usage.get("groups") or [],
                 "collected_at": agy_usage.get("collected_at"),
                 "source": "agy_usage_cli",
             }
-        claude, codex = await asyncio.gather(self._claude_quota_snapshot(), self.codex_collector.collect())
-        snapshots = {"antigravity": agy_snapshot, "claude": claude, "codex": codex}
+        snapshots = {
+            "antigravity": agy_snapshot,
+            "claude": await self._claude_quota_snapshot(accounts["claude"]),
+            "codex": self._codex_quota_snapshot(codex, accounts["codex"]),
+        }
         for provider, snapshot in snapshots.items():
             # build_provider_quota() drops the values of windows that have already reset.
-            await self._record_quota_history(provider, build_provider_quota(provider, snapshot))
-        return snapshots
+            await self._record_quota_history(
+                provider, build_provider_quota(provider, snapshot), account=accounts[provider]
+            )
+        return snapshots, accounts
 
     async def _collect_provider_quotas(
         self, agy_usage: dict[str, Any], *, claude_email: str | None = None
     ) -> dict[str, Any]:
-        snapshots, accounts = await asyncio.gather(
-            self._collect_quota_snapshots(agy_usage),
-            self.account_collector.collect(claude_email=claude_email),
-        )
-        agy_snapshot, claude, codex = snapshots["antigravity"], snapshots["claude"], snapshots["codex"]
+        snapshots, accounts = await self._collect_quota_snapshots(agy_usage, claude_email=claude_email)
+        reasons = {
+            "antigravity": agy_usage.get("reason"),
+            "claude": "No Claude rate_limit_event observed yet; it is recorded when a Claude task runs.",
+            "codex": "No rate_limits found in local Codex session logs.",
+        }
+        if accounts["claude"]:
+            reasons["claude"] = (
+                f"No Claude quota observed yet for {accounts['claude']}; "
+                "it is recorded when a Claude task runs with this account."
+            )
+        if accounts["codex"]:
+            reasons["codex"] = f"No Codex rate limits observed yet for {accounts['codex']}."
         return {
-            "antigravity": build_provider_quota(
-                "antigravity", agy_snapshot, reason=agy_usage.get("reason"), account=accounts["antigravity"]
-            ),
-            "claude": build_provider_quota(
-                "claude",
-                claude,
-                reason="No Claude rate_limit_event observed yet; it is recorded when a Claude task runs.",
-                account=accounts["claude"],
-            ),
-            "codex": build_provider_quota(
-                "codex",
-                codex,
-                reason="No rate_limits found in local Codex session logs.",
-                account=accounts["codex"],
-            ),
+            provider: build_provider_quota(
+                provider, snapshot, reason=reasons[provider], account=accounts[provider]
+            )
+            for provider, snapshot in snapshots.items()
         }
 
     async def get_quota_history(self) -> dict[str, Any]:
-        """Current quota buckets, each with its observed points in the current window."""
-        snapshots = await self._collect_quota_snapshots(await self._collect_agy_usage())
-        history = self.store.get_quota_history(days=14)
+        """Current quota buckets of the logged-in accounts, each with its observed points in the current window."""
+        snapshots, accounts = await self._collect_quota_snapshots(await self._collect_agy_usage())
+        history = self.store.get_quota_history(days=14, accounts=accounts)
         now = datetime.now(timezone.utc)
         series: list[dict[str, Any]] = []
         for provider, snapshot in snapshots.items():
@@ -1462,7 +1540,7 @@ class AgentDispatcher:
                 logger.warning("Quota sampling failed: %s", redact_secrets(str(exc)))
 
     async def _sample_quota_history(self) -> None:
-        """Record current quotas. Skips account lookups, and `agy usage` when something else ran it lately."""
+        """Record current quotas. Skips `agy usage` when something else ran it lately."""
         max_age = self.config.telemetry.quota_sample_interval_seconds / 2
         agy_usage = self.agy_collector.cached_within(max_age) or await self._collect_agy_usage()
         await self._collect_quota_snapshots(agy_usage)

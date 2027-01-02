@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Mapping, NamedTuple
 
 from overtone.models import (
     ACTIVE_STATUSES,
@@ -163,6 +163,18 @@ CREATE TABLE IF NOT EXISTS model_overrides (
     enabled INTEGER,
     role TEXT,
     updated_at TEXT NOT NULL
+);
+"""
+
+
+# `account` is the login label of the provider, '' when it is unknown (and for rows of older versions).
+_PROVIDER_QUOTAS_DDL = """
+CREATE TABLE IF NOT EXISTS provider_quotas (
+    provider TEXT NOT NULL,
+    account TEXT NOT NULL DEFAULT '',
+    snapshot_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, account)
 );
 """
 
@@ -342,17 +354,11 @@ class DispatcherStore:
                     observed_at TEXT NOT NULL
                 );
 
-                -- Latest passively observed quota snapshot per provider
-                CREATE TABLE IF NOT EXISTS provider_quotas (
-                    provider TEXT PRIMARY KEY,
-                    snapshot_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
                 -- Thinned time series of observed quota values (burndown chart)
                 CREATE TABLE IF NOT EXISTS provider_quota_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     provider TEXT NOT NULL,
+                    account TEXT NOT NULL DEFAULT '',
                     group_name TEXT NOT NULL,
                     bucket_id TEXT NOT NULL,
                     bucket_name TEXT NOT NULL,
@@ -361,9 +367,6 @@ class DispatcherStore:
                     reset_time TEXT,
                     observed_at TEXT NOT NULL
                 );
-
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_history
-                    ON provider_quota_history(provider, bucket_id, observed_at);
 
                 -- Settings changed from the GUI that must survive a restart
                 CREATE TABLE IF NOT EXISTS runtime_settings (
@@ -375,6 +378,8 @@ class DispatcherStore:
                 -- User ON/OFF choices per catalog model; they win over `enabled` in the config file
                 """
                 + _MODEL_OVERRIDES_DDL
+                + "-- Latest passively observed quota snapshot per provider and account"
+                + _PROVIDER_QUOTAS_DDL
             )
             self._migrate_existing_columns()
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_name);")
@@ -409,6 +414,7 @@ class DispatcherStore:
                 if "duplicate column" not in str(exc):
                     raise
         self._migrate_model_overrides()
+        self._migrate_quota_accounts()
 
     def _migrate_model_overrides(self) -> None:
         """Add `role` and make `enabled` nullable, so that a row can override the role alone.
@@ -438,6 +444,51 @@ class DispatcherStore:
                     f"SELECT model_name, enabled, {role}, updated_at FROM model_overrides_old"
                 )
                 self._conn.execute("DROP TABLE model_overrides_old")
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def _migrate_quota_accounts(self) -> None:
+        """Key quota snapshots and history by (provider, account); existing rows get the unknown account ''.
+
+        SQLite cannot change a primary key, so provider_quotas is rebuilt.
+        """
+
+        def has_account(table: str) -> bool:
+            return "account" in {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+        def is_current() -> bool:
+            indexes = {str(r["name"]) for r in self._conn.execute("PRAGMA index_list(provider_quota_history)")}
+            return (
+                has_account("provider_quotas")
+                and has_account("provider_quota_history")
+                and "idx_quota_history_account" in indexes
+                # The old unique index would reject two accounts observed at the same time.
+                and "idx_quota_history" not in indexes
+            )
+
+        if is_current():
+            return
+        self._conn.commit()
+        # The write lock makes a second process wait and then find the migration already done.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not has_account("provider_quotas"):
+                self._conn.execute("ALTER TABLE provider_quotas RENAME TO provider_quotas_old")
+                self._conn.execute(_PROVIDER_QUOTAS_DDL)
+                self._conn.execute(
+                    "INSERT INTO provider_quotas (provider, account, snapshot_json, updated_at) "
+                    "SELECT provider, '', snapshot_json, updated_at FROM provider_quotas_old"
+                )
+                self._conn.execute("DROP TABLE provider_quotas_old")
+            if not has_account("provider_quota_history"):
+                self._conn.execute("ALTER TABLE provider_quota_history ADD COLUMN account TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("DROP INDEX IF EXISTS idx_quota_history")
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_history_account "
+                "ON provider_quota_history(provider, account, bucket_id, observed_at)"
+            )
             self._conn.commit()
         except BaseException:
             self._conn.rollback()
@@ -697,24 +748,32 @@ class DispatcherStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def save_provider_quota(self, provider: str, snapshot: dict[str, Any]) -> None:
-        """Merge a snapshot into the stored one; an older observation never overrides a newer one."""
+    def save_provider_quota(self, provider: str, snapshot: dict[str, Any], *, account: str | None = "") -> None:
+        """Merge a snapshot into the account's stored one; an older observation never overrides a newer one."""
+        account = account or ""
         with self._lock:
-            merged = merge_quota_snapshots(self.get_provider_quota(provider), snapshot)
+            stored = self.get_provider_quota(provider, account=account)
+            if provider == "codex":
+                # Codex reports every window (possibly in several groups) at once, so there is nothing to merge.
+                observed, known = (parse_utc_iso(s.get("collected_at")) or "" for s in (snapshot, stored or {}))
+                merged = stored if stored and observed < known else snapshot
+            else:
+                merged = merge_quota_snapshots(stored, snapshot)
             self._conn.execute(
                 """
-                INSERT INTO provider_quotas (provider, snapshot_json, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(provider) DO UPDATE SET
+                INSERT INTO provider_quotas (provider, account, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(provider, account) DO UPDATE SET
                     snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at
                 """,
-                (provider, redact_secrets(json.dumps(merged, ensure_ascii=False)), utc_now_iso()),
+                (provider, account, redact_secrets(json.dumps(merged, ensure_ascii=False)), utc_now_iso()),
             )
             self._conn.commit()
 
-    def get_provider_quota(self, provider: str) -> dict[str, Any] | None:
+    def get_provider_quota(self, provider: str, *, account: str | None = "") -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT snapshot_json FROM provider_quotas WHERE provider = ?", (provider,)
+                "SELECT snapshot_json FROM provider_quotas WHERE provider = ? AND account = ?",
+                (provider, account or ""),
             ).fetchone()
         if row is None:
             return None
@@ -723,17 +782,38 @@ class DispatcherStore:
         except json.JSONDecodeError:
             return None
 
+    def has_provider_quota(self, provider: str) -> bool:
+        """Whether a snapshot of any account is stored."""
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM provider_quotas WHERE provider = ? LIMIT 1", (provider,)).fetchone()
+        return row is not None
+
+    def get_quota_accounts(self, provider: str) -> set[str]:
+        """Every account with a stored snapshot or history ('' = unknown account)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account FROM provider_quotas WHERE provider = ? "
+                "UNION SELECT account FROM provider_quota_history WHERE provider = ?",
+                (provider, provider),
+            ).fetchall()
+        return {str(r["account"]) for r in rows}
+
     def record_quota_history(
         self,
         provider: str,
         snapshot: dict[str, Any],
         *,
+        account: str | None = "",
         min_heartbeat_seconds: int = 1800,
         retention_days: int = 14,
     ) -> int:
         """Append the buckets of a quota snapshot that add information; returns the number of rows inserted."""
         return self.record_quota_history_batch(
-            provider, [snapshot], min_heartbeat_seconds=min_heartbeat_seconds, retention_days=retention_days
+            provider,
+            [snapshot],
+            account=account,
+            min_heartbeat_seconds=min_heartbeat_seconds,
+            retention_days=retention_days,
         )
 
     def record_quota_history_batch(
@@ -741,13 +821,15 @@ class DispatcherStore:
         provider: str,
         snapshots: list[dict[str, Any]],
         *,
+        account: str | None = "",
         min_heartbeat_seconds: int = 1800,
         retention_days: int = 14,
     ) -> int:
         """`record_quota_history` for many snapshots (oldest first) in one transaction.
 
-        A point is compared with the stored point just before it, so older seed points can arrive late.
+        A point is compared with the account's stored point just before it, so older seed points can arrive late.
         """
+        account = account or ""
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
         inserted = 0
         with self._lock:
@@ -769,9 +851,9 @@ class DispatcherStore:
                         reset_time = parse_utc_iso(bucket.get("reset_time"))
                         last = self._conn.execute(
                             "SELECT remaining_fraction, reset_time, observed_at FROM provider_quota_history "
-                            "WHERE provider = ? AND bucket_id = ? AND observed_at <= ? "
+                            "WHERE provider = ? AND account = ? AND bucket_id = ? AND observed_at <= ? "
                             "ORDER BY observed_at DESC LIMIT 1",
-                            (provider, bucket_id, observed_at),
+                            (provider, account, bucket_id, observed_at),
                         ).fetchone()
                         if last is not None:
                             age = datetime.fromisoformat(observed_at) - datetime.fromisoformat(last["observed_at"])
@@ -782,11 +864,12 @@ class DispatcherStore:
                             ):
                                 continue
                         inserted += self._conn.execute(
-                            "INSERT OR IGNORE INTO provider_quota_history (provider, group_name, bucket_id, "
+                            "INSERT OR IGNORE INTO provider_quota_history (provider, account, group_name, bucket_id, "
                             "bucket_name, window, remaining_fraction, reset_time, observed_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (
                                 provider,
+                                account,
                                 redact_secrets(str(group.get("name") or "")),
                                 bucket_id,
                                 redact_secrets(str(bucket.get("name") or bucket_id)),
@@ -800,24 +883,33 @@ class DispatcherStore:
         return inserted
 
     def has_quota_history(self, provider: str) -> bool:
+        """Whether history of any account is stored."""
         with self._lock:
             row = self._conn.execute(
                 "SELECT 1 FROM provider_quota_history WHERE provider = ? LIMIT 1", (provider,)
             ).fetchone()
         return row is not None
 
-    def get_quota_history(self, *, days: int = 14) -> dict[tuple[str, str], list[dict[str, Any]]]:
-        """Points of the last `days` days by (provider, bucket_id), oldest first."""
+    def get_quota_history(
+        self, days: int = 14, accounts: Mapping[str, str | None] | None = None
+    ) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Points of the last `days` days by (provider, bucket_id), oldest first.
+
+        `accounts` maps each wanted provider to its account (None = unknown). Without it, every row is returned.
+        """
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT provider, bucket_id, remaining_fraction, reset_time, observed_at "
+                "SELECT provider, account, bucket_id, remaining_fraction, reset_time, observed_at "
                 "FROM provider_quota_history WHERE observed_at >= ? ORDER BY observed_at",
                 (cutoff,),
             ).fetchall()
         history: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in rows:
-            history.setdefault((row["provider"], row["bucket_id"]), []).append(
+            provider = row["provider"]
+            if accounts is not None and (provider not in accounts or row["account"] != (accounts[provider] or "")):
+                continue
+            history.setdefault((provider, row["bucket_id"]), []).append(
                 {
                     "observed_at": row["observed_at"],
                     "remaining_fraction": row["remaining_fraction"],
